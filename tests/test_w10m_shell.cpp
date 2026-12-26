@@ -3,6 +3,7 @@
 #include "ffubox/logger.h"
 #include "ffubox/nt32/apiset.h"
 #include "ffubox/nt32/coreui_hle.h"
+#include "ffubox/nt32/d3d11_hle.h"
 #include "ffubox/nt32/nt_kernel.h"
 #include "ffubox/nt32/pe_loader.h"
 #include "ffubox/nt32/ssn_extractor.h"
@@ -156,14 +157,35 @@ ProbeResult RunShellBinaryProbe(const std::string& label,
     kernel.SetTraceSyscalls(true);
     kernel.SetStopOnUnimpl(false);
 
-    // Phase 5B: Reusable CoreUiHle module ONLY for StartHost.exe (sihost remains untouched)
+    // Phase 5B/5C: Reusable CoreUiHle + D3D11Hle modules ONLY for StartHost.exe (sihost remains untouched)
     CoreUiHle coreui_hle;
+    D3D11Hle d3d11_hle;
+    std::atomic<uint32_t> cb_present_count{0};
+    std::atomic<uint32_t> cb_last_w{0};
+    std::atomic<uint32_t> cb_last_h{0};
+    std::atomic<uint64_t> cb_last_nonzero_px{0};
     const bool use_coreui_hle = (label == "starthost");
     if (use_coreui_hle) {
         if (!coreui_hle.Install(kernel, arena, thunks)) {
             std::cerr << "CoreUiHle::Install failed\n";
             return result;
         }
+        if (!d3d11_hle.Install(kernel, arena, thunks)) {
+            std::cerr << "D3D11Hle::Install failed\n";
+            return result;
+        }
+        d3d11_hle.SetPresentCallback([&](const uint8_t* bgra, uint32_t w, uint32_t h, uint32_t pcnt) {
+            cb_present_count.store(pcnt, std::memory_order_release);
+            cb_last_w.store(w, std::memory_order_release);
+            cb_last_h.store(h, std::memory_order_release);
+            uint64_t nz = 0;
+            const uint32_t* p32 = reinterpret_cast<const uint32_t*>(bgra);
+            const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+            for (size_t i = 0; i < total; ++i) {
+                if (p32[i] != 0) ++nz;
+            }
+            cb_last_nonzero_px.store(nz, std::memory_order_release);
+        });
     }
 
     std::string err;
@@ -333,15 +355,65 @@ ProbeResult RunShellBinaryProbe(const std::string& label,
 
     if (use_coreui_hle) {
         const auto st = coreui_hle.GetStats();
+        const auto d3d = d3d11_hle.GetStats();
         std::cout << "\n--- CoreUiHle Stats ---\n"
                   << "  ICoreUI instances : " << st.coreui_instances << "\n"
                   << "  Handlers reg      : " << st.handlers_registered << "\n"
                   << "  Msgs enqueued     : " << st.messages_enqueued << "\n"
                   << "  Msgs dispatched   : " << st.messages_dispatched << "\n"
                   << "  vtable[28] enters : " << st.v28_iterations << "\n"
-                  << "  dwmmobile calls   : " << st.dwm_calls << "\n"
-                  << "  dxgi calls        : " << st.dxgi_calls << "\n"
-                  << "  d3d11 calls       : " << st.d3d11_calls << "\n";
+                  << "  dwmmobile calls   : " << st.dwm_calls << "\n";
+        std::cout << "\n--- D3D11Hle Stats & Render Pass Profile ---\n"
+                  << "  dxgi calls        : " << d3d.dxgi_calls << "\n"
+                  << "  d3d11 calls       : " << d3d.d3d11_calls << "\n"
+                  << "  Present count     : " << d3d.present_count
+                  << " (callback=" << cb_present_count.load()
+                  << ", " << cb_last_w.load() << "x" << cb_last_h.load()
+                  << ", nonzero_px=" << cb_last_nonzero_px.load() << ")\n"
+                  << "  ClearRTV calls    : " << d3d.clear_rtv_calls << "\n"
+                  << "  Draw calls        : " << d3d.draw_calls << "\n"
+                  << "  DrawIndexed calls : " << d3d.draw_indexed_calls << "\n"
+                  << "  Buffers created   : " << d3d.buffers_created << "\n"
+                  << "  Textures created  : " << d3d.textures_created << "\n"
+                  << "  RTVs / SRVs       : " << d3d.rtvs_created << " / " << d3d.srvs_created << "\n"
+                  << "  VS / PS created   : " << d3d.vs_created << " / " << d3d.ps_created << "\n"
+                  << "  InputLayouts      : " << d3d.input_layouts_created << "\n"
+                  << "  Blend/DS/RS/Samp  : " << d3d.blend_states_created << " / "
+                  << d3d.depth_stencil_states_created << " / "
+                  << d3d.rasterizer_states_created << " / "
+                  << d3d.sampler_states_created << "\n"
+                  << "  Queries created   : " << d3d.queries_created << "\n";
+        std::cout << "  Textures [" << d3d.textures.size() << "]:\n";
+        for (const auto& t : d3d.textures) {
+            std::cout << "    0x" << std::hex << t.guest_va << std::dec
+                      << "  " << t.width << "x" << t.height
+                      << " fmt=" << t.format << " mips=" << t.mip_levels
+                      << " bind=0x" << std::hex << t.bind_flags << std::dec
+                      << (t.is_backbuffer ? " [BACKBUFFER]" : "")
+                      << " bytes=" << t.byte_size
+                      << " nonZero=" << (t.has_nonzero_data ? "yes" : "no")
+                      << " (" << t.nonzero_bytes << " B)\n";
+        }
+        std::cout << "  Unique Shaders [" << d3d.unique_shaders.size() << "]:\n";
+        for (const auto& sh : d3d.unique_shaders) {
+            std::cout << "    " << (sh.is_pixel ? "PS" : "VS")
+                      << " size=" << sh.byte_size
+                      << " dxbc=" << (sh.has_dxbc_magic ? "yes" : "no")
+                      << " hash=0x" << std::hex << std::setw(16) << std::setfill('0') << sh.hash
+                      << std::dec << "\n";
+        }
+        if (!d3d.frames.empty()) {
+            std::cout << "  Captured Frames [" << d3d.frames.size() << "]:\n";
+            for (size_t i = 0; i < d3d.frames.size() && i < 5; ++i) {
+                const auto& f = d3d.frames[i];
+                std::cout << "    Frame #" << f.present_index << " " << f.width << "x" << f.height
+                          << " clears=" << f.clears.size()
+                          << " Draw=" << f.draw_calls << " DrawIdx=" << f.draw_indexed_calls
+                          << " verts=" << f.total_vertices << " idx=" << f.total_indices
+                          << " boundTex=" << f.bound_textures.size()
+                          << " VS=" << f.vs_hashes.size() << " PS=" << f.ps_hashes.size() << "\n";
+            }
+        }
     }
 
     Logger::Instance().Flush();

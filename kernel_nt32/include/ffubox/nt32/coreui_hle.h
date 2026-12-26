@@ -20,7 +20,7 @@ namespace ffubox::nt32 {
 class Nt32Kernel;
 
 // Reusable in-process CoreMessaging / CoreUIComponents HLE shim and
-// graphics entry-point logger (dwmmobile / DXGI / D3D11).
+// dwmmobile entry-point logger. (DXGI/D3D11 live in D3D11Hle.)
 //
 // Opt-in via Install(); leaves unrelated binaries untouched.
 // Implements a thread-safe per-ICoreUI work queue and emits a tiny Thumb-2
@@ -44,8 +44,6 @@ public:
         uint32_t handlers_registered = 0;
         uint32_t coreui_instances = 0;
         uint32_t dwm_calls = 0;
-        uint32_t dxgi_calls = 0;
-        uint32_t d3d11_calls = 0;
     };
 
     Stats GetStats() const;
@@ -131,8 +129,6 @@ private:
     std::atomic<uint32_t> handlers_registered_{0};
     std::atomic<uint32_t> coreui_instances_{0};
     std::atomic<uint32_t> dwm_calls_{0};
-    std::atomic<uint32_t> dxgi_calls_{0};
-    std::atomic<uint32_t> d3d11_calls_{0};
 
     mutable std::mutex mutex_;
     std::unordered_map<uint64_t, GuestAddr> coreui_by_thread_;

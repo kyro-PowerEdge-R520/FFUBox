@@ -4,6 +4,7 @@ add_library(ffubox_nt32 SHARED
     src/pe_loader.cpp
     src/hle_thunk.cpp
     src/coreui_hle.cpp
+    src/d3d11_hle.cpp
     src/win32k.cpp
     src/nt_kernel.cpp
 )

@@ -301,6 +301,13 @@ uint32_t Nt32Kernel::CreateSyntheticEvent(bool manual_reset, bool initial_state)
     return AllocHandle(std::move(ev));
 }
 
+int64_t Nt32Kernel::QueryQpcTicks() const {
+    static const auto t0 = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - t0).count();
+    return static_cast<int64_t>(ns / 100); // 10 MHz
+}
+
 uint32_t Nt32Kernel::AllocHandlePtr(std::shared_ptr<KernelHandleObject> obj) {
     std::lock_guard<std::mutex> lock(handles_mutex_);
     const uint32_t h = next_handle_;
@@ -1611,10 +1618,7 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         if (counter_ptr == 0) {
             return STATUS_INVALID_PARAMETER;
         }
-        static const auto t0 = std::chrono::steady_clock::now();
-        const auto now = std::chrono::steady_clock::now();
-        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - t0).count();
-        const int64_t ticks = static_cast<int64_t>(ns / 100); // 10 MHz
+        const int64_t ticks = QueryQpcTicks(); // 10 MHz
         const int64_t freq = 10000000LL;
         if (!arena.WriteValue(counter_ptr, ticks)) {
             return STATUS_ACCESS_VIOLATION;

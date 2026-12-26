@@ -443,3 +443,61 @@ In [coreui_hle.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox
 - Zero faults, zero `UNIMPL` NT syscalls, clean exit on both binaries.
 
 **Ready for Phase 5C**: Back `D3D11CreateDevice` / `IDXGIFactory2::CreateSwapChain` (`1440×2560`, `B8G8R8A8_UNORM`, 3-buffer `FLIP_DISCARD`, waitable object) and `ID3D11Device*` / `ID3D11DeviceContext*` with Vulkan + Android `SurfaceView`.
+
+## 14. Phase 5C: Dedicated `D3D11`/`DXGI` HLE Module & Render-Pass Seam Analysis
+
+### 1. Dedicated `D3D11Hle` Module Architecture
+Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp) (536 lines removed) into [d3d11_hle.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/d3d11_hle.h) and [d3d11_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/d3d11_hle.cpp), registered in [CMakeLists.txt](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/CMakeLists.txt).
+- **Guest memory pool (`0x7F800000..0x7FA00000`, 2 MB)**: strictly between `kThunkStubRegion` (`..0x7F800000`) and `kGdiSharedTableVa` (`0x7FA00000..`).
+  - `0x7F801000..0x7F80FFFF` (60 KB): **shared per-tag COM vtables** (`ID3D11Device` 48 slots, `ID3D11DeviceContext` 144 slots, `IDXGISwapChain*` 48 slots, `IDXGIFactory*` 20/28 slots, `IDXGIDevice` / `IDXGIAdapter1` / `IDXGIOutput` / `ID3D11*` resources 16 slots, `ID3D10Multithread` 8 slots).
+  - `0x7F810000..0x7F87FFFF` (448 KB): 16-byte COM object headers (no per-object vtable duplication or pool wrap).
+  - `0x7F880000..0x7F9FFFFF` (1.5 MB): staging ring buffer for `ID3D11DeviceContext::Map()` (falls back to `GuestArena::Reserve`+`Commit` for oversized mappings and frees on `Unmap`).
+- **Host-side tracking**:
+  - `BufferResource`, `Texture2DResource` (backing pixel bytes + `has_nonzero_data` / `nonzero_bytes` for `pInitialData`, `Map`/`Unmap`, `UpdateSubresource`, `CopyResource`, `ClearRenderTargetView`), `ViewResource` (`RTV`/`SRV`/`DSV`), `ShaderResource` (raw `DXBC` bytes, `DXBC` magic check, FNV-1a 64-bit hash), `InputLayoutResource`, `StateBlob` (blend/depth-stencil/rasterizer/sampler/query), `SwapChainState`, `ActiveMap`, and immediate-context `PipelineState` (RTVs/DSV, VS/PS SRVs/CBs, VBs/IB, input layout, topology, VS/PS, states, samplers, viewports, scissors).
+- **Phase 5D `PresentCallback` contract**:
+  ```cpp
+  using PresentCallback = std::function<void(const uint8_t* bgra,
+                                             uint32_t width,
+                                             uint32_t height,
+                                             uint32_t present_count)>;
+  ```
+  Invoked on `IDXGISwapChain::Present` (`slot 8`) and `IDXGISwapChain1::Present1` (`slot 22`) with a snapshot of the `B8G8R8A8_UNORM` backbuffer pixels, dimensions, and monotonic `present_count`. Wired in [test_w10m_shell.cpp](file:///Users/kyro/Downloads/FFUBox/tests/test_w10m_shell.cpp).
+
+### 2. Bugs Fixed from Phase 5B.3
+- **Shared 10 MHz QPC clock**: Added `Nt32Kernel::QueryQpcTicks() const` in [nt_kernel.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/nt_kernel.h) / [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp) so `NtQueryPerformanceCounter` and `IDXGISwapChain::GetFrameStatistics` (`slot 16`, 32-byte ARM32 layout with `SyncQPCTime` at `+0x10`) / `GetLastPresentCount` (`slot 17`) share the exact same monotonic clock.
+- **`ID3D11Device` vtable slot indices verified against `UIXRender.dll` disassembly**:
+  - `slot 20` (`+0x50`): `CreateBlendState` (`0x108` B `D3D11_BLEND_DESC`, `UIXRender.dll+0x3c950`)
+  - `slot 21` (`+0x54`): `CreateDepthStencilState` (`0x34` B, `UIXRender.dll+0x3ca84`)
+  - `slot 22` (`+0x58`): `CreateRasterizerState` (`0x28` B, `UIXRender.dll+0x3ca5c`)
+  - `slot 23` (`+0x5c`): `CreateSamplerState` (`0x34` B, `UIXRender.dll+0x3c900`)
+  - `slot 24`–`26`: `CreateQuery` / `CreatePredicate` / `CreateCounter`
+  - `slot 37`: `GetFeatureLevel` (`0xB000`); `slot 38` (`+0x98`): `GetCreationFlags` (saved creation flags, `UIXRender.dll+0x3d310`); `slot 40`: singleton `GetImmediateContext`.
+- **`ID3D10Multithread` QI fix**: `ID3D11Device::QueryInterface` for `{F898B024-B5C8-42CD-A14F-AC5ADBF4BE22}` (`UIXRender.dll+0x3d254`) now returns a dedicated `ID3D10Multithread` object instead of `self`, eliminating the spurious 4th `CreateBuffer(pDesc=0x1)` call (`Buffers created: 4 -> 3`).
+- **`CoreUiHle` window lifecycle fixes** in [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp):
+  - Added `CoreUIClientWindow::vtable[9]` (`IsOnScreen`/`IsForeground` -> `1`).
+  - Enqueued `cb_fn4(8)` (`1440×2560` size -> sets `CWindow+0x11f = 1` at `UIXRender.dll+0x42ec4`) followed by `cb_fn4(2)` (foreground/un-occluded -> calls `vtable[9]`, `UIXRender.dll+0x4117a`).
+  - Added `CoreUIConnection::vtable[5](this, &out_bool)` returning `1` (`UIXMobile.dll+0x1e81c`).
+
+### 3. Live Render-Pass Profile & Exact `Present()` Seam (`test_w10m_shell`)
+- **D3D11 / DXGI calls & resources observed**:
+  - `dxgi calls = 2`, `d3d11 calls = 1`, `dwmmobile calls = 0`
+  - `Buffers created = 3`, `RTVs / SRVs = 0 / 2`
+  - `Blend / DS / RS / Sampler states = 4 / 1 / 1 / 1`, `InputLayouts = 0`, `Queries = 0`
+  - `Textures created = 3`:
+    - `0x7f810090` — `1440×2560`, `fmt=87` (`DXGI_FORMAT_B8G8R8A8_UNORM`), `mips=1`, `bind=0x28` `[BACKBUFFER]`, `14,745,600 B`, `nonZero=no (0 B)`
+    - `0x7f810150` — `1024×1024`, `fmt=87`, `mips=1`, `bind=0x8`, `4,194,304 B`, `initData=no`, `nonZero=no (0 B)` (released after SRV creation)
+    - `0x7f810170` — `1024×1024`, `fmt=87`, `mips=1`, `bind=0x8`, `4,194,304 B`, `initData=no`, `nonZero=no (0 B)`
+  - `ClearRTV calls = 0`, `Draw calls = 0`, `DrawIndexed calls = 0`, `Present count = 0 (callback=0)`
+  - `VS / PS created = 0 / 0`, `Unique Shaders = 0` (6 shared shader/effect blobs of ~2.4–2.8 KB plus two `0x48`-byte blobs were delivered from `UIXn.dll` to `UIXRender.dll` via `ICoreUI::vtable[24]`/`[25]`, but `CreateVertexShader`/`CreatePixelShader` are not yet invoked before the render-tree gate below).
+- **Exact gate blocking the first `Present()`**:
+  - `UIXRender.dll+0x3c114` (60 Hz render tick) passes **all** device/window/foreground/dirty checks (`+0x440 = 0x19`, `b77 = 0x10`, `+0xf0 = 1, +0xf4 = 0`, swapchain `0x7f810080`) and calls `0x1003beb8 -> 0x1003f7a4`.
+  - `UIXRender.dll+0x3f7ca` early-exits because the root visual object (`r5 = 0x2df15f0`, `r1+0x14`) has `m_cVisibleRenderables == 0` (`+0x4c = 0`) and `dirty_flags == 0` (`+0x48 = 0`), so bit `0x2` of `+0x440` is never set and `0x1003b488` (`IDXGISwapChain::Present`) is never called.
+  - On `tid=104`, `UIXn.dll` builds visual nodes `0x1000000..0x100003c` (root `0x1000025` briefly set to `1440×2560`, then reset to `NaN` `0x7fc00000` along with containers `0x1000035..0x100003c`), `UIXMobile.dll` maps `UIXMobileRes.DLL` + `UIXMobileAssets1440x2560.DLL` (3.2 MB), queries WIC CLSID `{7ED96837-96F0-4812-B211-F13C24117ED3}\Instance` (`STATUS_OBJECT_NAME_NOT_FOUND`), calls `CoreUIHelper::vtable[14](0)` + `Release()` (`UIXMobile.dll+0x16384..0x16390`), and returns to idling in `ICoreUI::vtable[28]` (`LR=UIXn.dll+0x5d648`).
+  - `StartMenu.dll` is mapped into memory (`0x23b0000`) but no tile/model content is pushed into `0x1000035..0x100003c` (standalone probe has no `sihost`/broker/WIC decoder registration active).
+
+### 4. Live Probe Results (`test_w10m_shell`, `fastmem=true`)
+- **`sihost.exe`**: `terminated=yes exit=0x0 syscalls=920 unimpl_nt=0 win32k=3 modules=40`
+- **`StartHost.exe`**: `terminated=yes exit=0x0 syscalls=5867 unimpl_nt=0 win32k=8 modules=86 threads=3`
+- **`CoreUiHle Stats`**: `ICoreUI instances=2`, `Handlers reg=8`, `Msgs enqueued=221`, `Msgs dispatched=221`, `vtable[28] enters=950`, `dwmmobile=0`.
+
+**Ready for Phase 5D**: Attach the Android `ANativeWindow` / Vulkan swapchain via `D3D11Hle::SetPresentCallback(...)` and resolve the `StartMenu.dll` / WIC / broker activation seam so `UIXn` populates visible renderables (`r5+0x4c > 0`) and drives `CreateVertexShader`/`CreatePixelShader`/`Draw*`/`Present()`.
