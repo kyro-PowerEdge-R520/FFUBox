@@ -1,0 +1,28 @@
+package org.ffubox.app
+
+/**
+ * Kotlin JNI bridge into libffubox_core.so, libffubox_nt32.so, and libffubox_jni.so.
+ */
+object NativeBridge {
+    init {
+        System.loadLibrary("ffubox_core")
+        System.loadLibrary("ffubox_nt32")
+        System.loadLibrary("ffubox_jni")
+    }
+
+    external fun nativeConfigureLogger(logPath: String)
+    external fun nativeDetectHost(): String
+    external fun nativeGetLogTail(maxLines: Int): String
+    external fun nativeClearLogs()
+    external fun nativeRunGuestExe(
+        profileDir: String,
+        exeName: String,
+        args: String,
+        subsystem: Int,
+        enableFastmem: Boolean
+    ): String
+
+    external fun nativeInspectFfu(ffuPath: String): String
+    external fun nativeCreateSession(profileDir: String): Long
+    external fun nativeBootProfile(sessionHandle: Long): Int
+}
