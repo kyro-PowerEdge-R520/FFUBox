@@ -579,3 +579,17 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 - **Run 1 (`vtable[4]` + `vtable[7]`) & Run 2 (`vtable[5]` + `vtable[4]` + `vtable[7]`)**: `vtable[5]` fired (`CoreUISessionClient::vtable[4]` at `lr=UIXMobile.dll+0x17032`), `vtable[4]` fetched `res://StartMenu!Main.uix#Frame` and set `Session+0xf0 |= 0x80`, and `vtable[7]` entered `PageManager::ActivateSession` (`0x1001e6d4`).
 - **D3D11Hle Stats**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases), `RTVs/SRVs=0/2`, `VS/PS=0/0` (`syscalls=2312`, `Msgs=228/228`, `vtable[28] enters=245`).
 - **Next Blocker**: Inside `PageManager::ActivateSession` (`UIXMobile.dll+0x1e6fe`), the lookup `0x1001e55c` in `PageManager+0x3c` by `Session+0xc0` returned `NULL`, hitting the assert at `UIXMobile.dll+0x27d70` (`Memory fault (write32) at VA=0x0 PC=0x1327d70 LR=0x131e585`). Next pass should inspect `0x1001e73c` vs `0x1001e55c` to see which list/callback populates `PageManager+0x3c` (or why `Session+0xc0` did not match).
+
+
+## 20. Phase 5C.7: `PageManager::ActivateSession` Lookup Fix & `StartMenu.DLL` Resource Load
+
+### 1. Root Cause in `UIXMobile.dll`
+- `PageManager::CreateSession` (`0x1001e48c`) allocates `Session` (`0xf8` bytes), runs `Session::Init` (`0x100186dc`), and inserts `Session` into `PageManager+0x3c` (`0x1001e524`).
+- `Session::Init` (`0x100187ec`) executes `strd r10, r8, [r5, #192]`, storing `0` at `Session+0xc0` and the `CoreUISession*` handle (`a1`) at `Session+0xc4`.
+- `PageManager::FindSession` (`0x1001e55c`) compares the lookup key against `[Session+0xc4]`, whereas `Session::OnActivate` (`0x10018216`, via `session_cb::vtable[7]`) loads `[Session+0xc0]` (`0`) and passes it to `PageManager::ActivateSession` (`0x1001e6d4`), causing `FindSession` to return `NULL` and hit the assert at `0x10027d70`.
+
+### 2. Implementation & Run Results
+- In [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp), `CoreUIClientCreate::vtable[11]` stashes `Session*` (`a3 - 0x20`) and `session_id` (`a1`) in `fake_client+0x10..0x14`, and `CoreUISessionClient::vtable[4]` (`lr=UIXMobile.dll+0x17032`, invoked from `session_cb::vtable[5]`) propagates `session_id` into `Session+0xc0` when `[+0xc0] == 0 && [+0xc4] == session_id`.
+- **Result**: `PageManager::ActivateSession` -> `PageManager::SetActiveSession` (`0x1001e7a0`) succeeded cleanly! `UIXMobile.dll` then resolved `res://StartMenu!Main.uix#Frame` and mapped `C:\Windows\System32\StartMenu.DLL` (`0x033e0000`, `size=0x1af000`), advancing from `2312` to `2744` syscalls (`Msgs=230/230`, `vtable[28] enters=258`).
+- **D3D11Hle Stats**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases), `RTVs/SRVs=0/2`, `VS/PS=0/0`.
+- **Next Blocker**: `StartHost.exe` logged `OutputDebugString: Cn::Process::NotifyOutOfMemory().` and exited with `0xd00001ad` shortly after mapping `StartMenu.DLL`. Next pass should trace the failing allocation/call leading into `Cn::Process::NotifyOutOfMemory()`.

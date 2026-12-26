@@ -905,6 +905,12 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             tc.Arena().ReadValue(cb_vtbl + 20u, cb_fn5);
             tc.Arena().ReadValue(cb_vtbl + 28u, cb_fn7);
         }
+        // Stash Session* (a3 - 0x20) and session handle (a1) in fake_client+0x10..0x14
+        // (fake_client+0x20 is used for the UTF-16LE URI in vtable[31]).
+        if (fake_client != 0 && a3 >= 0x20u) {
+            tc.Arena().WriteValue(fake_client + 0x10u, a3 - 0x20u);
+            tc.Arena().WriteValue(fake_client + 0x14u, a1);
+        }
         if (owner_coreui != 0 && cb_fn5 != 0) {
             // session_cb::vtable[5] (0x100185bd) posts 0x100185ad -> 0x10017cc0, which registers
             // Session in PageManager+0x3c via 0x1001e73c so ActivateSession (0x1001e6d4) finds it.
@@ -949,6 +955,36 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             << " owner=0x" << owner_coreui << " (S_OK)";
         Logger::Instance().Log(LogTag::THUNK, oss.str());
         std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "CoreUISessionClient") == 0 && slot == 4) {
+        // CoreUISessionClient::vtable[4](this) (UIXMobile.dll+0x17030, called from session_cb::vtable[5])
+        // Session::Init (0x100187ec) does `strd r10, r8, [Session, #0xc0]` leaving Session+0xc0=0
+        // and Session+0xc4=session_id, whereas Session::OnActivate (0x10018216) loads Session+0xc0
+        // and passes it to PageManager::ActivateSession -> FindSession (which compares Session+0xc4).
+        const GuestAddr self_va = tc.ReadArgU32(0);
+        GuestAddr session_va = 0;
+        uint32_t session_id = 0;
+        if (self_va != 0 &&
+            tc.Arena().ReadValue(self_va + 0x10u, session_va) &&
+            tc.Arena().ReadValue(self_va + 0x14u, session_id) &&
+            session_va != 0 && session_id != 0) {
+            uint32_t val_c0 = 0;
+            uint32_t val_c4 = 0;
+            tc.Arena().ReadValue(session_va + 0xc0u, val_c0);
+            tc.Arena().ReadValue(session_va + 0xc4u, val_c4);
+            if (val_c0 == 0 && val_c4 == session_id) {
+                tc.Arena().WriteValue(session_va + 0xc0u, session_id);
+            }
+            std::ostringstream oss;
+            oss << "[HLE-COM]   -> CoreUISessionClient::vtable[4] session_va=0x"
+                << std::hex << session_va << " [+0xc0]=0x" << val_c0
+                << " [+0xc4]=0x" << val_c4 << " id=0x" << session_id << " (S_OK)";
+            Logger::Instance().Log(LogTag::THUNK, oss.str());
+            std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        }
         tc.SetReturnU32(S_OK);
         return;
     }
