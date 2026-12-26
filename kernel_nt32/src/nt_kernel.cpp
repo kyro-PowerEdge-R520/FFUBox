@@ -1062,6 +1062,18 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         return STATUS_SUCCESS;
     });
 
+    RegisterSyscall("NtSetWnfProcessNotificationEvent", [](CpuContext&, GuestArena&) -> NtStatus {
+        return STATUS_SUCCESS;
+    });
+
+    RegisterSyscall("NtSubscribeWnfStateChange", [](CpuContext&, GuestArena&) -> NtStatus {
+        return STATUS_SUCCESS;
+    });
+
+    RegisterSyscall("NtUnsubscribeWnfStateChange", [](CpuContext&, GuestArena&) -> NtStatus {
+        return STATUS_SUCCESS;
+    });
+
     RegisterSyscall("NtWaitForAlertByThreadId", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
         const GuestAddr timeout_ptr = ReadSyscallArg(ctx, 1);
         bool infinite = false;
@@ -1721,6 +1733,57 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         if (ret_len_ptr) {
             const uint32_t rl = 0;
             arena.WriteValue(ret_len_ptr, rl);
+        }
+        return STATUS_SUCCESS;
+    });
+
+    RegisterSyscall("NtQueryInformationThread", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const uint32_t info_class = ReadSyscallArg(ctx, 1);
+        const GuestAddr info_buf = ReadSyscallArg(ctx, 2);
+        const uint32_t info_len = ReadSyscallArg(ctx, 3);
+        const GuestAddr ret_len_ptr = ReadSyscallArg(ctx, 4);
+        if (info_buf != 0 && info_len > 0) {
+            std::vector<uint8_t> zeros(info_len, 0);
+            arena.Write(info_buf, zeros.data(), info_len);
+        }
+        uint32_t ret_len = 0;
+        if (info_class == 0 && info_buf != 0 && info_len >= 28) {
+            // ThreadBasicInformation (32-bit: 28 bytes)
+            const uint32_t exit_status = 0;
+            const uint32_t teb_va = ctx.tpidrurw;
+            const uint32_t pid = 100u;
+            const uint32_t tid = CurrentTid();
+            const uint32_t affinity = 1u;
+            const uint32_t priority = 8u;
+            const uint32_t base_priority = 8u;
+            arena.WriteValue(info_buf + 0x00, exit_status);
+            arena.WriteValue(info_buf + 0x04, teb_va);
+            arena.WriteValue(info_buf + 0x08, pid);
+            arena.WriteValue(info_buf + 0x0C, tid);
+            arena.WriteValue(info_buf + 0x10, affinity);
+            arena.WriteValue(info_buf + 0x14, priority);
+            arena.WriteValue(info_buf + 0x18, base_priority);
+            ret_len = 28;
+        } else if (info_class == 1 && info_len >= 32) {
+            // ThreadTimes (zeroed timestamps)
+            ret_len = 32;
+        } else if (info_class == 9 && info_buf != 0 && info_len >= 4) {
+            // ThreadQuerySetWin32StartAddress
+            arena.WriteValue(info_buf, 0u);
+            ret_len = 4;
+        } else if (info_class == 16 && info_buf != 0 && info_len >= 4) {
+            // ThreadIsIoPending
+            arena.WriteValue(info_buf, 0u);
+            ret_len = 4;
+        } else if (info_class == 23 && info_buf != 0 && info_len >= 16) {
+            // ThreadCycleTime (0x17)
+            const uint64_t cycles = 1000ULL;
+            arena.WriteValue(info_buf + 0x00, cycles);
+            arena.WriteValue(info_buf + 0x08, cycles);
+            ret_len = 16;
+        }
+        if (ret_len_ptr != 0) {
+            arena.WriteValue(ret_len_ptr, ret_len);
         }
         return STATUS_SUCCESS;
     });
@@ -2510,6 +2573,7 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
     // --- Object Manager & Sections ---
     RegisterSyscall("NtCreateSection", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
         const GuestAddr out_handle_ptr = ReadSyscallArg(ctx, 0);
+        const GuestAddr max_size_ptr = ReadSyscallArg(ctx, 3);
         const uint32_t alloc_attrs = ReadSyscallArg(ctx, 5);
         const uint32_t file_handle = ReadSyscallArg(ctx, 6);
         if (out_handle_ptr == 0) return STATUS_INVALID_PARAMETER;
@@ -2524,11 +2588,19 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             std::lock_guard<std::mutex> flock(fobj->sync_mutex);
             sec.file_bytes = fobj->file_bytes;
             sec.path_or_key = fobj->path_or_key;
+        } else if (max_size_ptr != 0) {
+            uint64_t max_sz = 0;
+            if (arena.ReadValue(max_size_ptr, max_sz) && max_sz > 0) {
+                constexpr uint64_t kMaxAnonSection = 64ULL * 1024ULL * 1024ULL;
+                const uint64_t clamped = std::min<uint64_t>(max_sz, kMaxAnonSection);
+                sec.section_max_size = (clamped + kGuestPageMask) & ~static_cast<uint64_t>(kGuestPageMask);
+            }
         }
         if (trace_syscalls_) {
             Logger::Instance().Log(LogTag::SYSCALL,
                 "  NtCreateSection(image=" + std::string(sec.section_is_image ? "yes" : "no") +
-                ", file=\"" + sec.path_or_key + "\", bytes=" + std::to_string(sec.file_bytes.size()) + ")");
+                ", file=\"" + sec.path_or_key + "\", bytes=" + std::to_string(sec.file_bytes.size()) +
+                ", max_sz=" + std::to_string(sec.section_max_size) + ")");
         }
         const uint32_t h = AllocHandle(std::move(sec));
         arena.WriteValue(out_handle_ptr, h);
@@ -2620,16 +2692,20 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         // Data section fallback (including \Windows\SharedSection and DBWIN_BUFFER)
         constexpr GuestAddr kDbwinBufferBase = 0x7FCA0000u;
         const bool is_dbwin = (sec->path_or_key == "DBWIN_BUFFER");
-        const uint32_t sz = sec->file_bytes.empty()
-                                ? kGuestPageSize
-                                : static_cast<uint32_t>((sec->file_bytes.size() + kGuestPageMask) & ~kGuestPageMask);
+        uint32_t sz = sec->file_bytes.empty()
+                          ? kGuestPageSize
+                          : static_cast<uint32_t>((sec->file_bytes.size() + kGuestPageMask) & ~kGuestPageMask);
+        if (sec->section_max_size > sz) {
+            sz = static_cast<uint32_t>(sec->section_max_size);
+        }
         GuestAddr base = req_base;
         if (is_dbwin && base == 0) {
             base = kDbwinBufferBase;
         } else if (ToLower(sec->path_or_key) == "\\windows\\sharedsection" && base == 0) {
             base = kSharedSectionBase;
         }
-        if (arena.ReserveAndCommit(base, sz, kPageRead | kPageWrite) != STATUS_SUCCESS) {
+        if (arena.Reserve(base, sz) != STATUS_SUCCESS ||
+            arena.Commit(base, sz, kPageRead | kPageWrite) != STATUS_SUCCESS) {
             return STATUS_NO_MEMORY;
         }
         if (is_dbwin) {
@@ -2704,6 +2780,22 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             // Minimal BASE_STATIC_SERVER_DATA layout (strings in high region)
             write_ustr(0x000, 0x2000, "C:\\Windows");
             write_ustr(0x008, 0x2100, "C:\\Windows\\System32");
+            // Keep BASE_STATIC_SERVER_DATA.SysInfo (SYSTEM_BASIC_INFORMATION at +0x124)
+            // populated so GlobalMemoryStatusEx never hits __brkdiv0 on PageSize.
+            const uint32_t sys_basic[11] = {
+                0u,          // +0x124: Reserved
+                156250u,     // +0x128: TimerResolution (15.625ms in 100ns units)
+                4096u,       // +0x12C: PageSize
+                0x80000u,    // +0x130: NumberOfPhysicalPages (2 GB)
+                1u,          // +0x134: LowestPhysicalPageNumber
+                0x80000u,    // +0x138: HighestPhysicalPageNumber
+                0x10000u,    // +0x13C: AllocationGranularity
+                0x10000u,    // +0x140: MinimumUserModeAddress
+                0x7FFEFFFFu, // +0x144: MaximumUserModeAddress
+                0xFu,        // +0x148: ActiveProcessorsAffinityMask
+                4u,          // +0x14C: NumberOfProcessors
+            };
+            std::memcpy(sec.file_bytes.data() + 0x124u, sys_basic, sizeof(sys_basic));
             const uint32_t h = AllocHandle(std::move(sec));
             arena.WriteValue(out_handle_ptr, h);
             Logger::Instance().Log(LogTag::SYSCALL,
@@ -2899,6 +2991,10 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
     });
 
     RegisterSyscall("NtAssociateWaitCompletionPacket", [](CpuContext&, GuestArena&) -> NtStatus {
+        return STATUS_SUCCESS;
+    });
+
+    RegisterSyscall("NtCancelWaitCompletionPacket", [](CpuContext&, GuestArena&) -> NtStatus {
         return STATUS_SUCCESS;
     });
 

@@ -350,3 +350,41 @@ Observed sequence in `test_w10m_shell` (`fastmem=true`, `threads=1`, `exit=0x0`,
 
 ### Next (Phase 5B-2)
 Identify what the poll loop waits for (likely a field in the slot-19 reply or an object created by messages `0x2d/0x2e/0x22`), then the graphics-creation path should fire; hook parameter logging is already in place.
+
+## 12. Phase 5B.2: Zero Unimplemented NT Syscalls, `CoreUiHle` Render Tick & Timer Dispatch, & `1440×2560` Visual Tree
+
+### 1. 5 Cleared NT Syscalls (`unimpl_nt=0` on both `sihost.exe` and `StartHost.exe`)
+Implemented in [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp):
+- `NtSetWnfProcessNotificationEvent` (`SSN=0x019a`) -> `STATUS_SUCCESS`
+- `NtCancelWaitCompletionPacket` (`SSN=0x0090`) -> `STATUS_SUCCESS`
+- `NtQueryInformationThread` (`SSN=0x0025`) — supports classes `0` (`ThreadBasicInformation`), `1` (`ThreadTimes`), `9` (`ThreadQuerySetWin32StartAddress`), `16` (`ThreadIsIoPending`), and `23`/`0x17` (`ThreadCycleTime`, 16 bytes)
+- `NtSubscribeWnfStateChange` (`SSN=0x01a1`) -> `STATUS_SUCCESS`
+- `NtUnsubscribeWnfStateChange` (`SSN=0x01b3`) -> `STATUS_SUCCESS`
+
+### 2. 2 Root-Cause Kernel Fixes
+- **Anonymous `NtCreateSection` / `NtMapViewOfSection` `VA=0x0` crash**: Added `section_max_size` to `KernelHandleObject` ([nt_kernel.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/nt_kernel.h)), parsed `PLARGE_INTEGER MaximumSize` (arg3) in `NtCreateSection`, and switched `NtMapViewOfSection`'s data-section path from by-value `arena.ReserveAndCommit(base, sz, ...)` (which left `base == 0` and crashed `ntdll.dll+0xbaac2`) to `arena.Reserve(base, sz)` + `arena.Commit(base, sz, ...)`.
+- **`NtOpenSection("\\Windows\\SharedSection")` wiping `PageSize`**: The synthetic 64 KB buffer created in `NtOpenSection` omitted `BASE_STATIC_SERVER_DATA.SysInfo` (`+0x124`, `PageSize=4096` at `+0x12C`), wiping the initial value on remap and killing worker `tid=108` with `__brkdiv0` inside `GlobalMemoryStatusEx` (`KERNELBASE.dll+0xbfe44`) during `Run #40`. Populating `sys_basic` in `NtOpenSection` eliminated the crash.
+
+### 3. Expanded Graphics Export & SwapChain Logging Hooks
+In [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp):
+- **`dwmmobile.dll` (all 9 exports)**: `InitializeBridgedDWM`, `RegisterToplevelVisual`, `UnregisterToplevelVisual`, `CreateRenderTargetForMonitor`, `DestroyRenderTargetForMonitor`, `UpdateMonitorHandle`, `InitializeMinDWMEx`, `UninitializeMinDWM`, `UpdateVisualInputRoute`.
+  - Static inspection of `UIXRender.dll` located the `dwmmobile.dll` delay-import IAT at `0x100a07d4..0x100a07e8` (literal refs: `RegisterToplevelVisual` `0x10053034`, `InitializeBridgedDWM` `0x100547d0`, `CreateRenderTargetForMonitor` `0x100574a4`).
+- **`dxgi.dll`**: `CreateDXGIFactory`, `CreateDXGIFactory1`, `CreateDXGIFactory2`, plus `IDXGIFactory*` vtable logging/stubs for `EnumAdapters` (slot 7), `EnumAdapters1` (slot 12), `CreateSwapChain` (slot 10), `CreateSwapChainForHwnd` (slot 15), `CreateSwapChainForCoreWindow` (slot 16), and `CreateSwapChainForComposition` (slot 24).
+- **`d3d11.dll`**: `D3D11CoreCreateDevice`, `D3D11CreateDevice`, `D3D11CreateDeviceAndSwapChain`.
+- Added `caller_lr` tracking on `ICoreUI::vtable[21]` / `vtable[19]`.
+
+### 4. Decoded `0xc0010` / `ICoreUI` Dispatch Fixes
+In [coreui_hle.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/coreui_hle.h) and [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp):
+- **`0xc0010` sync barrier**: `hdr=[0x2, 0x1000001, 0x2, 0xc0010]` (`UIXn.dll+0x1cf8e`) is a UIX sync request; `UIXRender.dll+0x4867e` replies `[1, 2, 0]` and `UIXn.dll+0x5ca84` calls `ICoreUI::vtable[29]` to exit the nested sync-wait pump.
+- **48-slot `ICoreUI` vtable**: Bumped from 32 to 48 slots after hitting a null call at `UIXRender.dll+0x41346` (`ldr.w r4, [r4, #0x84]` = `vtable[33]`, handle wait registration).
+- **`ICoreUI::vtable[31]` render/vsync tick**: Wired `UIXRender.dll+0x3d5e2` -> `UIXRender.dll+0x3ac2c -> 0x3c114` to dispatch at 60 Hz (`16 ms`) with `flag=1` and a writable 16-byte `out_deadline` buffer. Confirmed running cleanly (`vtable[28]` enters up to `705`, 3,255 `NtQueryPerformanceCounter` calls in a 15 s window, zero crashes).
+- **`ICoreUITimer::vtable[6]` deferred-work dispatch**: Recorded timer `(owner_coreui, fn, ctx)` in `vtable[9]` / `vtable[15]` and enqueued armed (`enable != 0`) callbacks (`UIXn.dll+0x11156` -> `UIXn.dll+0x5b988`) onto their owning `ICoreUI` pump, waking `tid=104`.
+- **Cross-thread `vtable[21]` buffer-steal race fix**: Added a `5 ms` grace window in `CommitAllPendingForTarget` so `tid=108` no longer flushes `tid=104`'s in-flight `vtable[21]` buffers before `tid=104` finishes writing message headers (fixed corrupted `[0, 0, 0, 0]` messages -> `0x2f` and `0x19`).
+- **Additional CoreUI COM out-objects**: Wired `CoreUIFactoryCreate::vtable[5]` (`CoreUIConnection`), `CoreUIConnection::QueryInterface` (slot 0 returning `this`, `S_OK`), and `CoreUIClientCreate::vtable[7]` (`CoreUISecurity`).
+
+### 5. Live Probe Results & Next Seam (Phase 5B.3)
+- **`sihost.exe`**: `terminated=yes exit=0x0 syscalls=920 unimpl_nt=0 win32k=3 modules=40`
+- **`StartHost.exe`**: `terminated=yes exit=0x0 syscalls=2042 unimpl_nt=0 win32k=7 modules=85 threads=2`
+- **`CoreUiHle Stats`**: `ICoreUI instances=2`, `Handlers reg=8`, `Msgs enqueued=66`, `Msgs dispatched=56`, `vtable[28] enters=64`, `dwmmobile=0`, `dxgi=0`, `d3d11=0`.
+- **Breakthrough**: `StartHost.exe` passes the `0xc0010` sync, sets its real **`1440×2560` display size** (`hdr=[0x2b, 0x1000024, 0x5a0, 0xa00]`), constructs visual tree `0x1000024..0x1000027`, loads **`inputhost.dll`**, and enters **`TextInputFramework.dll`**.
+- **Current boundary (Phase 5B.3 seam)**: Before `UIXRender` invokes `dwmmobile.dll` / `DXGI` / `D3D11`, `tid=108` faults at `TextInputFramework.dll+0x1edf6` (`VA=0x0`, missing `TextInputFramework` server object from `CoreUIFactoryCreate::vtable[4]` / `CoreUIClientCreate`).

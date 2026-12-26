@@ -5,6 +5,7 @@
 #include "ffubox/types.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -57,6 +58,12 @@ private:
         uint32_t handler_id = 0;
     };
 
+    struct RegisteredTimer {
+        GuestAddr owner_coreui = 0;
+        GuestAddr callback_fn = 0;
+        GuestAddr callback_ctx = 0;
+    };
+
     struct QueuedTask {
         GuestAddr target_coreui = 0;
         uint32_t target_handler_id = 0;
@@ -72,6 +79,10 @@ private:
         std::deque<QueuedTask> tasks;
         uint64_t dispatched = 0;
         bool quit_requested = false;
+        GuestAddr tick_fn = 0;
+        GuestAddr tick_ctx = 0;
+        GuestAddr tick_deadline_va = 0;
+        uint64_t ticks_dispatched = 0;
     };
 
     struct PendingMsg {
@@ -80,6 +91,8 @@ private:
         uint32_t target_handler_id = 0;
         GuestAddr buf_va = 0;
         uint32_t msg_size = 0;
+        GuestAddr caller_lr = 0;
+        std::chrono::steady_clock::time_point created_at{};
     };
 
     GuestAddr MakeFakeComObject(const char* tag, uint32_t num_slots);
@@ -119,6 +132,7 @@ private:
     mutable std::mutex mutex_;
     std::unordered_map<uint64_t, GuestAddr> coreui_by_thread_;
     std::unordered_map<uint32_t, RegisteredHandler> handlers_;
+    std::unordered_map<GuestAddr, RegisteredTimer> timers_;
     std::unordered_map<GuestAddr, std::shared_ptr<CoreUiQueue>> queues_;
     std::unordered_map<uint64_t, PendingMsg> pending_by_caller_;
     std::unordered_map<std::string, uint32_t> slot_log_counts_;

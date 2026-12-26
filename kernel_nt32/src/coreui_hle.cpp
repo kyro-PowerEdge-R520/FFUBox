@@ -20,10 +20,11 @@ constexpr uint32_t  kComObjPoolEndOff  = 0x00010000u; // 0x7FB21000..0x7FB2FFFF
 constexpr GuestAddr kMsgBufPoolBase    = kFakeComPoolBase + 0x00010000u;
 constexpr uint32_t  kMsgBufPoolSize    = 0x00090000u; // 576 KB ring (0x7FB30000..0x7FBBFFFF)
 
-constexpr uint32_t S_OK            = 0x00000000u;
-constexpr uint32_t E_NOINTERFACE   = 0x80004002u;
-constexpr uint32_t E_ABORT         = 0x80004004u;
-constexpr uint32_t D3D_FL_11_0     = 0x0000B000u;
+constexpr uint32_t S_OK                 = 0x00000000u;
+constexpr uint32_t E_NOINTERFACE        = 0x80004002u;
+constexpr uint32_t E_ABORT              = 0x80004004u;
+constexpr uint32_t DXGI_ERROR_NOT_FOUND = 0x887A0002u;
+constexpr uint32_t D3D_FL_11_0          = 0x0000B000u;
 
 } // namespace
 
@@ -172,13 +173,14 @@ void CoreUiHle::CommitPendingMsgLocked(PendingMsg& pm) {
     arena_->ReadValue(pm.buf_va + 0x08, w2);
     arena_->ReadValue(pm.buf_va + 0x0C, w3);
 
-    if (messages_enqueued_.load(std::memory_order_relaxed) < 60) {
+    if (messages_enqueued_.load(std::memory_order_relaxed) < 120) {
         std::ostringstream oss;
         oss << "[HLE-DISPATCH] Enqueue handler_id=" << std::dec << h.handler_id
             << " target_coreui=0x" << std::hex << h.owner_coreui
             << " fn=" << kernel_->SymbolizeAddress(h.callback_fn)
             << " ctx=0x" << h.callback_ctx
             << " buf=0x" << pm.buf_va << " sz=0x" << pm.msg_size
+            << " lr=" << kernel_->SymbolizeAddress(pm.caller_lr)
             << " hdr=[0x" << w0 << ",0x" << w1 << ",0x" << w2 << ",0x" << w3 << "]";
         Logger::Instance().Log(LogTag::THUNK, oss.str());
         std::fprintf(stderr, "  %s\n", oss.str().c_str());
@@ -209,10 +211,14 @@ void CoreUiHle::CommitPendingForCaller(uint64_t caller_key) {
 }
 
 void CoreUiHle::CommitAllPendingForTarget(GuestAddr target_coreui) {
+    const auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& kv : pending_by_caller_) {
         PendingMsg& pm = kv.second;
         if (!pm.valid) continue;
+        // Give the producing thread a brief grace window to finish writing message words
+        // after vtable[21] returns before a worker thread flushes the buffer cross-thread.
+        if (now - pm.created_at < std::chrono::milliseconds(5)) continue;
         auto hit = handlers_.find(pm.target_handler_id);
         if (hit != handlers_.end() && hit->second.owner_coreui == target_coreui) {
             CommitPendingMsgLocked(pm);
@@ -241,6 +247,11 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
 
         QueuedTask task{};
         bool have_task = false;
+        bool have_tick = false;
+        GuestAddr tick_fn = 0;
+        GuestAddr tick_ctx = 0;
+        GuestAddr tick_deadline_va = 0;
+        uint64_t tick_num = 0;
         bool should_quit = false;
         {
             std::unique_lock<std::mutex> qlock(q->mutex);
@@ -252,7 +263,7 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                 q->quit_requested = false;
                 should_quit = true;
             } else {
-                q->cv.wait_for(qlock, std::chrono::milliseconds(10));
+                q->cv.wait_for(qlock, std::chrono::milliseconds(16));
                 if (!q->tasks.empty()) {
                     task = q->tasks.front();
                     q->tasks.pop_front();
@@ -260,6 +271,12 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                 } else if (q->quit_requested) {
                     q->quit_requested = false;
                     should_quit = true;
+                } else if (q->tick_fn != 0 && q->tick_deadline_va != 0) {
+                    have_tick = true;
+                    tick_fn = q->tick_fn;
+                    tick_ctx = q->tick_ctx;
+                    tick_deadline_va = q->tick_deadline_va;
+                    tick_num = ++q->ticks_dispatched;
                 }
             }
         }
@@ -281,7 +298,7 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
 
         if (have_task) {
             const uint64_t disp = messages_dispatched_.fetch_add(1, std::memory_order_release) + 1;
-            if (disp <= 60 || (disp % 10000) == 0) {
+            if (disp <= 120 || (disp % 10000) == 0) {
                 std::ostringstream oss;
                 oss << "[HLE-DISPATCH] Run #" << std::dec << disp
                     << " coreui=0x" << std::hex << coreui_va
@@ -297,6 +314,26 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
             tc.Cpu().r[1] = task.callback_ctx;
             tc.Cpu().r[2] = task.buf_va;
             tc.Cpu().r[3] = task.msg_size;
+            return;
+        }
+
+        if (have_tick) {
+            const uint8_t zeros[16]{};
+            arena_->WriteDirect(tick_deadline_va, zeros, sizeof(zeros));
+            if (tick_num <= 5) {
+                std::ostringstream oss;
+                oss << "[HLE-DISPATCH] Tick #" << std::dec << tick_num
+                    << " coreui=0x" << std::hex << coreui_va
+                    << " fn=" << kernel_->SymbolizeAddress(tick_fn)
+                    << " ctx=0x" << tick_ctx
+                    << " deadline=0x" << tick_deadline_va;
+                Logger::Instance().Log(LogTag::THUNK, oss.str());
+                std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            }
+            tc.Cpu().r[0] = tick_fn | 1u;
+            tc.Cpu().r[1] = tick_ctx;
+            tc.Cpu().r[2] = 1u;
+            tc.Cpu().r[3] = tick_deadline_va;
             return;
         }
     }
@@ -335,6 +372,11 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
     }
 
     if (slot == 0) {
+        if (std::strcmp(tag, "CoreUIConnection") == 0) {
+            if (a2 != 0) tc.Arena().WriteValue(a2, this_va);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
         tc.SetReturnU32(E_NOINTERFACE); // QueryInterface
         return;
     }
@@ -365,6 +407,10 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             // Returns a COM timer/registration object (UIXn.dll+0x1114c calls out_obj->vtable[...]).
             const GuestAddr out_ptr = tc.ReadArgU32(5);
             const GuestAddr fake_timer = MakeFakeComObject("ICoreUITimer", 16);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                timers_[fake_timer] = RegisteredTimer{this_va, a1, a2};
+            }
             if (out_ptr != 0) tc.Arena().WriteValue(out_ptr, fake_timer);
             std::ostringstream oss;
             oss << "[HLE-COM]   -> vtable[9] created fake ICoreUITimer=0x" << std::hex << fake_timer
@@ -427,6 +473,10 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             // ICoreUI::vtable[15](this, callback_fn, callback_ctx, &out_timer_obj)
             // Returns a COM timer/registration object (UIXn.dll+0x1c506 calls out_obj->vtable[6]).
             const GuestAddr fake_timer = MakeFakeComObject("ICoreUITimer", 16);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                timers_[fake_timer] = RegisteredTimer{this_va, a1, a2};
+            }
             if (a3 != 0) tc.Arena().WriteValue(a3, fake_timer);
             std::ostringstream oss;
             oss << "[HLE-COM]   -> vtable[15] created fake ICoreUITimer=0x" << std::hex << fake_timer
@@ -463,12 +513,13 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
                 tc.Arena().ReadValue(copy_va + 0x0C, w3);
             }
 
-            if (messages_enqueued_.load(std::memory_order_relaxed) < 60) {
+            if (messages_enqueued_.load(std::memory_order_relaxed) < 120) {
                 std::ostringstream oss;
                 oss << "[HLE-DISPATCH] vtable[19] target_id=0x" << std::hex << target_id
                     << " flags=0x" << flags
                     << " src=0x" << src_buf << " copy=0x" << copy_va
                     << " sz=0x" << msg_size
+                    << " lr=" << kernel_->SymbolizeAddress(lr)
                     << " hdr=[0x" << w0 << ",0x" << w1 << ",0x" << w2 << ",0x" << w3 << "] words=";
                 for (uint32_t i = 0; i < msg_size / 4 && i < 16 && copy_va; ++i) {
                     uint32_t w = 0;
@@ -525,6 +576,8 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
                     /*target_handler_id=*/a1,
                     /*buf_va=*/buf_va,
                     /*msg_size=*/a3,
+                    /*caller_lr=*/lr,
+                    /*created_at=*/std::chrono::steady_clock::now(),
                 };
             }
             tc.SetReturnU32(S_OK);
@@ -544,6 +597,222 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
                 q->quit_requested = true;
                 q->cv.notify_all();
             }
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 31) {
+            // ICoreUI::vtable[31](this, tick_fn, tick_ctx) -> Register render/vsync tick callback.
+            auto q = GetOrCreateQueue(this_va);
+            GuestAddr deadline_va = 0;
+            {
+                std::lock_guard<std::mutex> qlock(q->mutex);
+                deadline_va = q->tick_deadline_va;
+            }
+            if (deadline_va == 0) {
+                deadline_va = AllocMsgBuffer(16);
+                if (deadline_va != 0) {
+                    const uint8_t zeros[16]{};
+                    tc.Arena().WriteDirect(deadline_va, zeros, sizeof(zeros));
+                }
+            }
+            {
+                std::lock_guard<std::mutex> qlock(q->mutex);
+                q->tick_fn = a1;
+                q->tick_ctx = a2;
+                q->tick_deadline_va = deadline_va;
+                q->cv.notify_one();
+            }
+            std::ostringstream oss;
+            oss << "[HLE-COM]   -> vtable[31] registered tick fn=" << kernel_->SymbolizeAddress(a1)
+                << " ctx=0x" << std::hex << a2
+                << " deadline=0x" << deadline_va;
+            Logger::Instance().Log(LogTag::THUNK, oss.str());
+            std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+    }
+
+    if (std::strcmp(tag, "CoreUIClientCreate") == 0 && slot == 7) {
+        const GuestAddr fake = MakeFakeComObject("CoreUISecurity", 16);
+        if (a1 != 0) tc.Arena().WriteValue(a1, fake);
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    const bool is_factory = (std::strcmp(tag, "CoreUIFactoryCreate") == 0);
+    if (is_factory && slot == 5) {
+        const GuestAddr fake = MakeFakeComObject("CoreUIConnection", 32);
+        if (a3 != 0) tc.Arena().WriteValue(a3, fake);
+        std::ostringstream oss;
+        oss << "[HLE-COM]   -> CoreUIFactoryCreate::vtable[5] created fake=0x"
+            << std::hex << fake << " -> *0x" << a3 << " (S_OK)";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    const bool is_timer = (std::strcmp(tag, "ICoreUITimer") == 0);
+    if (is_timer && slot == 6) {
+        // ICoreUITimer::vtable[6](this, bool enable)
+        if (a1 != 0) {
+            RegisteredTimer t{};
+            bool found = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                auto it = timers_.find(this_va);
+                if (it != timers_.end()) {
+                    t = it->second;
+                    found = true;
+                }
+            }
+            if (found && t.callback_fn != 0) {
+                QueuedTask task;
+                task.target_coreui = t.owner_coreui;
+                task.target_handler_id = 0;
+                task.callback_fn = t.callback_fn;
+                task.callback_ctx = t.callback_ctx;
+                task.buf_va = 0;
+                task.msg_size = 0;
+                EnqueueTask(task);
+                if (count <= 10) {
+                    std::ostringstream oss;
+                    oss << "[HLE-COM]   -> ICoreUITimer::vtable[6] armed timer=0x" << std::hex << this_va
+                        << " owner=0x" << t.owner_coreui
+                        << " fn=" << kernel_->SymbolizeAddress(t.callback_fn)
+                        << " ctx=0x" << t.callback_ctx;
+                    Logger::Instance().Log(LogTag::THUNK, oss.str());
+                    std::fprintf(stderr, "  %s\n", oss.str().c_str());
+                }
+            }
+        }
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    const bool is_dxgi_factory = (std::strncmp(tag, "IDXGIFactory", 12) == 0);
+    if (is_dxgi_factory) {
+        if (slot == 7 || slot == 12) {
+            // EnumAdapters / EnumAdapters1(this, index, ppAdapter)
+            if (a1 == 0) {
+                const GuestAddr fake_adapter = MakeFakeComObject("IDXGIAdapter1", 16);
+                if (a2 != 0) tc.Arena().WriteValue(a2, fake_adapter);
+                std::ostringstream oss;
+                oss << "[HLE-GFX] " << tag << "::EnumAdapters" << (slot == 12 ? "1" : "")
+                    << "(idx=0, ppAdapter=0x" << std::hex << a2
+                    << ", lr=" << kernel_->SymbolizeAddress(lr)
+                    << ") -> fake=0x" << fake_adapter << " (S_OK)";
+                Logger::Instance().Log(LogTag::THUNK, oss.str());
+                std::fprintf(stderr, "  %s\n", oss.str().c_str());
+                tc.SetReturnU32(S_OK);
+            } else {
+                tc.SetReturnU32(DXGI_ERROR_NOT_FOUND);
+            }
+            return;
+        }
+        auto log_desc1 = [&](GuestAddr desc_ptr, std::ostringstream& oss) {
+            if (desc_ptr == 0) return;
+            uint32_t w = 0, h = 0, fmt = 0, stereo = 0, sc_cnt = 0, sc_qual = 0;
+            uint32_t usage = 0, buf_cnt = 0, scaling = 0, swap_eff = 0, alpha = 0, flags = 0;
+            tc.Arena().ReadValue(desc_ptr + 0x00, w);
+            tc.Arena().ReadValue(desc_ptr + 0x04, h);
+            tc.Arena().ReadValue(desc_ptr + 0x08, fmt);
+            tc.Arena().ReadValue(desc_ptr + 0x0C, stereo);
+            tc.Arena().ReadValue(desc_ptr + 0x10, sc_cnt);
+            tc.Arena().ReadValue(desc_ptr + 0x14, sc_qual);
+            tc.Arena().ReadValue(desc_ptr + 0x18, usage);
+            tc.Arena().ReadValue(desc_ptr + 0x1C, buf_cnt);
+            tc.Arena().ReadValue(desc_ptr + 0x20, scaling);
+            tc.Arena().ReadValue(desc_ptr + 0x24, swap_eff);
+            tc.Arena().ReadValue(desc_ptr + 0x28, alpha);
+            tc.Arena().ReadValue(desc_ptr + 0x2C, flags);
+            oss << " desc1={w=" << std::dec << w << ", h=" << h
+                << ", fmt=" << fmt << ", stereo=" << stereo
+                << ", sample=" << sc_cnt << "x" << sc_qual
+                << ", usage=0x" << std::hex << usage
+                << ", bufCnt=" << std::dec << buf_cnt
+                << ", scaling=" << scaling
+                << ", swapEffect=" << swap_eff
+                << ", alpha=" << alpha
+                << ", flags=0x" << std::hex << flags << "}";
+        };
+        if (slot == 10) {
+            // CreateSwapChain(this, pDevice, pDesc, ppSwapChain)
+            dxgi_calls_.fetch_add(1, std::memory_order_release);
+            const GuestAddr fake_sc = MakeFakeComObject("IDXGISwapChain", 20);
+            if (a3 != 0) tc.Arena().WriteValue(a3, fake_sc);
+            std::ostringstream oss;
+            oss << "[HLE-GFX] " << tag << "::CreateSwapChain(dev=0x" << std::hex << a1
+                << ", pDesc=0x" << a2 << ", ppSC=0x" << a3;
+            if (a2 != 0) {
+                uint32_t w = 0, h = 0, fmt = 0, buf_cnt = 0, hwnd = 0, windowed = 0, swap_eff = 0, flags = 0;
+                tc.Arena().ReadValue(a2 + 0x00, w);
+                tc.Arena().ReadValue(a2 + 0x04, h);
+                tc.Arena().ReadValue(a2 + 0x10, fmt);
+                tc.Arena().ReadValue(a2 + 0x28, buf_cnt);
+                tc.Arena().ReadValue(a2 + 0x2C, hwnd);
+                tc.Arena().ReadValue(a2 + 0x30, windowed);
+                tc.Arena().ReadValue(a2 + 0x34, swap_eff);
+                tc.Arena().ReadValue(a2 + 0x38, flags);
+                oss << " desc={w=" << std::dec << w << ", h=" << h
+                    << ", fmt=" << fmt << ", bufCnt=" << buf_cnt
+                    << ", hwnd=0x" << std::hex << hwnd
+                    << ", windowed=" << std::dec << windowed
+                    << ", swapEffect=" << swap_eff
+                    << ", flags=0x" << std::hex << flags << "}";
+            }
+            oss << ", lr=" << kernel_->SymbolizeAddress(lr) << ") -> fake=0x" << fake_sc << " (S_OK)";
+            Logger::Instance().Log(LogTag::THUNK, oss.str());
+            std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 15) {
+            // CreateSwapChainForHwnd(this, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain)
+            dxgi_calls_.fetch_add(1, std::memory_order_release);
+            const GuestAddr pp_sc = tc.ReadArgU32(6);
+            const GuestAddr fake_sc = MakeFakeComObject("IDXGISwapChain1", 32);
+            if (pp_sc != 0) tc.Arena().WriteValue(pp_sc, fake_sc);
+            std::ostringstream oss;
+            oss << "[HLE-GFX] " << tag << "::CreateSwapChainForHwnd(dev=0x" << std::hex << a1
+                << ", hwnd=0x" << a2 << ", pDesc=0x" << a3;
+            log_desc1(a3, oss);
+            oss << ", lr=" << kernel_->SymbolizeAddress(lr) << ") -> fake=0x" << fake_sc << " (S_OK)";
+            Logger::Instance().Log(LogTag::THUNK, oss.str());
+            std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 16) {
+            // CreateSwapChainForCoreWindow(this, pDevice, pWindow, pDesc, pRestrictToOutput, ppSwapChain)
+            dxgi_calls_.fetch_add(1, std::memory_order_release);
+            const GuestAddr pp_sc = tc.ReadArgU32(5);
+            const GuestAddr fake_sc = MakeFakeComObject("IDXGISwapChain1", 32);
+            if (pp_sc != 0) tc.Arena().WriteValue(pp_sc, fake_sc);
+            std::ostringstream oss;
+            oss << "[HLE-GFX] " << tag << "::CreateSwapChainForCoreWindow(dev=0x" << std::hex << a1
+                << ", pWindow=0x" << a2 << ", pDesc=0x" << a3;
+            log_desc1(a3, oss);
+            oss << ", lr=" << kernel_->SymbolizeAddress(lr) << ") -> fake=0x" << fake_sc << " (S_OK)";
+            Logger::Instance().Log(LogTag::THUNK, oss.str());
+            std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 24) {
+            // CreateSwapChainForComposition(this, pDevice, pDesc, pRestrictToOutput, ppSwapChain)
+            dxgi_calls_.fetch_add(1, std::memory_order_release);
+            const GuestAddr pp_sc = tc.ReadArgU32(4);
+            const GuestAddr fake_sc = MakeFakeComObject("IDXGISwapChain1", 32);
+            if (pp_sc != 0) tc.Arena().WriteValue(pp_sc, fake_sc);
+            std::ostringstream oss;
+            oss << "[HLE-GFX] " << tag << "::CreateSwapChainForComposition(dev=0x" << std::hex << a1
+                << ", pDesc=0x" << a2;
+            log_desc1(a2, oss);
+            oss << ", lr=" << kernel_->SymbolizeAddress(lr) << ") -> fake=0x" << fake_sc << " (S_OK)";
+            Logger::Instance().Log(LogTag::THUNK, oss.str());
+            std::fprintf(stderr, "  %s\n", oss.str().c_str());
             tc.SetReturnU32(S_OK);
             return;
         }
@@ -634,7 +903,7 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
             }
         }
         if (fake == 0) {
-            fake = MakeFakeComObject("ICoreUI", 32);
+            fake = MakeFakeComObject("ICoreUI", 48);
             std::lock_guard<std::mutex> lock(mutex_);
             coreui_by_thread_[tid_key] = fake;
         }
@@ -678,15 +947,45 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
         });
     }
 
-    hle.RegisterExportHook("dwmmobile.dll", "InitializeBridgedDWM", [this](ThunkCallContext& tc) {
-        dwm_calls_.fetch_add(1, std::memory_order_release);
+    for (const char* dwm_fn : {
+             "InitializeBridgedDWM",
+             "RegisterToplevelVisual",
+             "UnregisterToplevelVisual",
+             "CreateRenderTargetForMonitor",
+             "DestroyRenderTargetForMonitor",
+             "UpdateMonitorHandle",
+             "InitializeMinDWMEx",
+             "UninitializeMinDWM",
+             "UpdateVisualInputRoute",
+         }) {
+        hle.RegisterExportHook("dwmmobile.dll", dwm_fn, [this, dwm_fn](ThunkCallContext& tc) {
+            dwm_calls_.fetch_add(1, std::memory_order_release);
+            std::ostringstream oss;
+            oss << "[HLE-GFX] dwmmobile.dll!" << dwm_fn << "("
+                << "a0=0x" << std::hex << tc.ReadArgU32(0)
+                << ", a1=0x" << tc.ReadArgU32(1)
+                << ", a2=0x" << tc.ReadArgU32(2)
+                << ", a3=0x" << tc.ReadArgU32(3)
+                << ", a4=0x" << tc.ReadArgU32(4)
+                << ", a5=0x" << tc.ReadArgU32(5)
+                << ", lr=" << kernel_->SymbolizeAddress(tc.Cpu().Lr()) << ") -> S_OK";
+            Logger::Instance().Log(LogTag::THUNK, oss.str());
+            std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            tc.SetReturnU32(S_OK);
+        });
+    }
+
+    hle.RegisterExportHook("dxgi.dll", "CreateDXGIFactory", [this](ThunkCallContext& tc) {
+        dxgi_calls_.fetch_add(1, std::memory_order_release);
+        const GuestAddr riid_ptr = tc.ReadArgU32(0);
+        const GuestAddr pp_factory = tc.ReadArgU32(1);
+        const GuestAddr fake = MakeFakeComObject("IDXGIFactory", 20);
+        if (pp_factory != 0) tc.Arena().WriteValue(pp_factory, fake);
         std::ostringstream oss;
-        oss << "[HLE-GFX] dwmmobile.dll!InitializeBridgedDWM("
-            << "a0=0x" << std::hex << tc.ReadArgU32(0)
-            << ", a1=0x" << tc.ReadArgU32(1)
-            << ", a2=0x" << tc.ReadArgU32(2)
-            << ", a3=0x" << tc.ReadArgU32(3)
-            << ", lr=" << kernel_->SymbolizeAddress(tc.Cpu().Lr()) << ") -> S_OK";
+        oss << "[HLE-GFX] dxgi.dll!CreateDXGIFactory(riid=0x" << std::hex << riid_ptr
+            << ", ppFactory=0x" << pp_factory
+            << ", lr=" << kernel_->SymbolizeAddress(tc.Cpu().Lr())
+            << ") -> fake=0x" << fake << " (S_OK)";
         Logger::Instance().Log(LogTag::THUNK, oss.str());
         std::fprintf(stderr, "  %s\n", oss.str().c_str());
         tc.SetReturnU32(S_OK);
@@ -721,6 +1020,20 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
             << ", ppFactory=0x" << pp_factory
             << ", lr=" << kernel_->SymbolizeAddress(tc.Cpu().Lr())
             << ") -> fake=0x" << fake << " (S_OK)";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(S_OK);
+    });
+
+    hle.RegisterExportHook("d3d11.dll", "D3D11CoreCreateDevice", [this](ThunkCallContext& tc) {
+        d3d11_calls_.fetch_add(1, std::memory_order_release);
+        std::ostringstream oss;
+        oss << "[HLE-GFX] d3d11.dll!D3D11CoreCreateDevice(";
+        for (uint32_t i = 0; i < 10; ++i) {
+            if (i) oss << ", ";
+            oss << "a" << std::dec << i << "=0x" << std::hex << tc.ReadArgU32(i);
+        }
+        oss << ", lr=" << kernel_->SymbolizeAddress(tc.Cpu().Lr()) << ") -> S_OK";
         Logger::Instance().Log(LogTag::THUNK, oss.str());
         std::fprintf(stderr, "  %s\n", oss.str().c_str());
         tc.SetReturnU32(S_OK);

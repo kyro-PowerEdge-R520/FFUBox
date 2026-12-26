@@ -62,6 +62,7 @@ struct KernelHandleObject {
     bool dirty_write = false;
     std::vector<uint8_t> file_bytes;
     uint64_t file_pos = 0;
+    uint64_t section_max_size = 0;
 
     // Synchronization / thread state (guarded by Nt32Kernel::wait_mutex_)
     std::mutex sync_mutex;
@@ -88,6 +89,7 @@ struct KernelHandleObject {
           dirty_write(o.dirty_write),
           file_bytes(std::move(o.file_bytes)),
           file_pos(o.file_pos),
+          section_max_size(o.section_max_size),
           owner_tid(o.owner_tid),
           recursion_count(o.recursion_count),
           sem_count(o.sem_count),
@@ -107,6 +109,7 @@ struct KernelHandleObject {
             dirty_write = o.dirty_write;
             file_bytes = std::move(o.file_bytes);
             file_pos = o.file_pos;
+            section_max_size = o.section_max_size;
             owner_tid = o.owner_tid;
             recursion_count = o.recursion_count;
             sem_count = o.sem_count;
