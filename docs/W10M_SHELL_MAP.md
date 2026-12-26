@@ -527,3 +527,17 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 ### 3. Exact Remaining Blocker Before First `Present()`
 - `Present` is still `0` (`m_cVisibleRenderables == 0` at `UIXRender.dll+0x3f7ca`) because `CoreUIClientCreate::vtable[11]` (`UIXMobile.dll+0x187dc`) currently returns `S_OK` without firing the navigation/activation callback on `session_cb` (`a3 = 0x11065f8`, `Session+0x20`, `UIXMobile.dll` vtable `0x10002388`).
 - Firing that single `session_cb` navigation callback is the exact seam that enters `UIXMobile.dll+0x18320..0x18490`, reads `L"res://StartMenu!Main.uix#Frame"` from `0x1003d820`, instantiates the `StartMenu.dll` visual tree, and drives `UIXRender.dll` past `m_cVisibleRenderables > 0` into `CreateVertexShader`/`CreatePixelShader`/`Draw*`/`Present()`.
+
+## 16. Phase 5C.3: `UIXMobile.dll` `session_cb` Navigation Callback (`vtable 0x10002388`)
+
+### 1. `UIXMobile.dll` Vtable `0x10002388` Analysis
+- Dumped `UIXMobile.dll` vtable `0x10002388` (`Session+0x20`):
+  - `slot[4]` (`+0x10`) = `0x100184f9` (`OnNavigateTo(this=session_cb, r1=nav_type, r2=uri, r3=buf, [sp]=buf_len)`).
+  - `r2 == 0` is safely handled by `0x1002106c` (`cbz r0 -> return 0`), and `r3 == 0` skips the buffer copy at `0x10018560`.
+  - `slot[4]` posts `UIXMobile.dll+0x18255` (`Session` handler) onto the `ICoreUI` loop via `0x10013394`.
+  - At `UIXMobile.dll+0x182de`, `0x10018255` dispatches on `nav_type` (`[r9]` = `r1`): `nav_type == 1` branches to `0x1001836a -> 0x100183e4` (which reads `L"res://StartMenu!Main.uix#Frame"` from `0x1003d820`).
+
+### 2. `CoreUIClientCreate::vtable[11]` Wiring & Run Results
+- Wired `CoreUIClientCreate::vtable[11](this, session, flags, session_cb)` in [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp) to enqueue `session_cb->vtable[4](session_cb, nav_type=1, 0, 0)` onto `tid=104`'s `ICoreUI` loop.
+- **Run 1 (`nav_type=0`)**: `CoreUIClientCreate::vtable[11]` fired cleanly (`cb_fn4=UIXMobile.dll+0x184f8`, `Msgs enqueued=224`, `Msgs dispatched=224`, `vtable[28] enters=952`; `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Buffers=3`, `Textures=3`, `RTV/SRV=0/2`, `Present=0`). Disassembly of `0x100182de` showed `nav_type=1` is required to enter `0x1001836a..0x183e4`.
+- **Run 2 (`nav_type=1`)**: `test_w10m_shell` hit a pre-`vtable[11]` thread-scheduling spin (`syscalls=198069`, `threads=2`, `dxgi=0`, `d3d11=0`) before `tid=104` reached `CoreUIClientCreate::vtable[11]`. Next pass should investigate the `tid=104`/`tid=108` scheduling spin and verify `UIXMobile.dll+0x1836a..0x18490` execution with `nav_type=1`.

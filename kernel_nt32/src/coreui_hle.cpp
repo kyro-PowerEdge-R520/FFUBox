@@ -880,6 +880,44 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         return;
     }
 
+    if (std::strcmp(tag, "CoreUIClientCreate") == 0 && slot == 11) {
+        // CoreUIClientCreate::vtable[11](this, a1=session, a2=flags, a3=session_cb) (UIXMobile.dll+0x187dc)
+        // session_cb (UIXMobile.dll vtable 0x10002388) slot[4] = 0x100184f9(this, nav_id=0, uri=NULL, buf=NULL)
+        // posts UIXMobile.dll+0x18255 -> 0x100183e4 (L"res://StartMenu!Main.uix#Frame").
+        GuestAddr owner_coreui = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = coreui_by_thread_.find(CurrentCallerKey());
+            if (it != coreui_by_thread_.end()) {
+                owner_coreui = it->second;
+            }
+        }
+        GuestAddr cb_vtbl = 0;
+        GuestAddr cb_fn4 = 0;
+        if (a3 != 0 && tc.Arena().ReadValue(a3, cb_vtbl) && cb_vtbl != 0) {
+            tc.Arena().ReadValue(cb_vtbl + 16u, cb_fn4);
+        }
+        if (owner_coreui != 0 && cb_fn4 != 0) {
+            QueuedTask task;
+            task.target_coreui = owner_coreui;
+            task.target_handler_id = 0;
+            task.callback_fn = cb_fn4 & ~1u;
+            task.callback_ctx = a3;
+            task.buf_va = 1; // r1=1 (Launch/New) -> enters UIXMobile.dll+0x1836a..0x183e4
+            task.msg_size = 0;
+            EnqueueTask(task);
+        }
+        std::ostringstream oss;
+        oss << "[HLE-COM]   -> CoreUIClientCreate::vtable[11] session=0x"
+            << std::hex << a1 << " cb=0x" << a3
+            << " cb_fn4=" << kernel_->SymbolizeAddress(cb_fn4)
+            << " owner=0x" << owner_coreui << " (S_OK)";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
     if (std::strcmp(tag, "CoreUIClientCreate") == 0 && slot == 9) {
         // CoreUIClientCreate::vtable[9](this, a1=cb_obj, &out_obj) (UIXMobile.dll+0x1e3aa)
         const GuestAddr fake = MakeFakeComObject("CoreUIConnection", 64);
