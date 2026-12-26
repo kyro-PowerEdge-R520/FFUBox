@@ -57,6 +57,10 @@ public:
                        const std::string& symbol_name,
                        ThunkFn handler);
 
+    uint32_t RegisterThunkAndGetId(const std::string& dll_name,
+                                   const std::string& symbol_name,
+                                   ThunkFn handler);
+
     void EnableDll(const std::string& dll_name);
     void DisableDll(const std::string& dll_name);
     bool IsDllEnabled(const std::string& dll_name) const;

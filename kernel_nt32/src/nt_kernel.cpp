@@ -2472,8 +2472,11 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
                 if (slash != std::string::npos) {
                     img_name = img_name.substr(slash + 1);
                 }
-                std::lock_guard<std::mutex> lock(state_mutex_);
-                mapped_images_.push_back(MappedImageInfo{target_base, nt.OptionalHeader.SizeOfImage, std::move(img_name)});
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    mapped_images_.push_back(MappedImageInfo{target_base, nt.OptionalHeader.SizeOfImage, img_name});
+                }
+                hle_patcher_.PatchMappedModule(img_name, target_base, arena, thunks_, CurrentCpu());
             }
             arena.WriteValue(base_ptr_addr, target_base);
             if (view_size_ptr) arena.WriteValue(view_size_ptr, nt.OptionalHeader.SizeOfImage);
@@ -2884,10 +2887,10 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             << ", send=0x" << send_msg << ", recv=0x" << recv_msg
             << ", caller=" << SymbolizeAddress(ctx.Lr()) << ")";
         if (send_msg != 0) {
-            uint32_t words[16]{};
+            uint32_t words[20]{};
             if (arena.Read(send_msg, words, sizeof(words)) == STATUS_SUCCESS) {
                 oss << " send_words=[";
-                for (int i = 0; i < 16; ++i) {
+                for (int i = 0; i < 20; ++i) {
                     if (i) oss << ",";
                     oss << std::hex << words[i];
                 }
@@ -2909,6 +2912,9 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             const uint16_t chunk_idx = 0u;
             const uint16_t chunk_cnt = 1u;
             const uint32_t payload_len = 8u;
+            const uint32_t rpc_total_len = 8u;
+            const uint8_t  rpc_version = 1u;
+            const uint16_t rpc_method_id = 0u;
             std::memcpy(reply + 0x00, &data_len, 2);
             std::memcpy(reply + 0x02, &total_len, 2);
             std::memcpy(reply + 0x04, &msg_type, 2);
@@ -2916,13 +2922,16 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             std::memcpy(reply + 0x30, &chunk_idx, 2);
             std::memcpy(reply + 0x32, &chunk_cnt, 2);
             std::memcpy(reply + 0x38, &payload_len, 4);
+            std::memcpy(reply + 0x40, &rpc_total_len, 4);
+            std::memcpy(reply + 0x44, &rpc_version, 1);
+            std::memcpy(reply + 0x46, &rpc_method_id, 2);
             arena.Write(recv_msg, reply, sizeof(reply));
             if (buf_len_ptr != 0) {
                 const uint32_t out_len = sizeof(reply);
                 arena.WriteValue(buf_len_ptr, out_len);
             }
             Logger::Instance().Log(LogTag::ALPC,
-                "  -> synthesized CoreMessagingRegistrar LPC_REPLY (0x48 bytes)");
+                "  -> synthesized CoreMessagingRegistrar LPC_REPLY (0x48 bytes, ver=1, method=0)");
         }
         (void)send_attr;
         return STATUS_SUCCESS;

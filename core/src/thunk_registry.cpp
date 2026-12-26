@@ -98,20 +98,29 @@ void ThunkRegistry::Initialize(GuestArena& arena) {
 void ThunkRegistry::RegisterThunk(const std::string& dll_name,
                                   const std::string& symbol_name,
                                   ThunkFn handler) {
+    (void)RegisterThunkAndGetId(dll_name, symbol_name, std::move(handler));
+}
+
+uint32_t ThunkRegistry::RegisterThunkAndGetId(const std::string& dll_name,
+                                              const std::string& symbol_name,
+                                              ThunkFn handler) {
     std::lock_guard<std::mutex> lock(mutex_);
     const std::string norm_dll = Normalize(dll_name);
     const std::string key = norm_dll + "!" + Normalize(symbol_name);
-    if (key_to_id_.count(key) != 0) {
-        entries_[key_to_id_[key]].fn = std::move(handler);
-        return;
+    auto it = key_to_id_.find(key);
+    if (it != key_to_id_.end()) {
+        entries_[it->second].fn = std::move(handler);
+        return it->second;
     }
     Entry entry;
     entry.id = static_cast<uint32_t>(entries_.size());
     entry.dll = norm_dll;
     entry.symbol = symbol_name;
     entry.fn = std::move(handler);
+    const uint32_t id = entry.id;
     entries_.push_back(std::move(entry));
-    key_to_id_[key] = entries_.back().id;
+    key_to_id_[key] = id;
+    return id;
 }
 
 void ThunkRegistry::EnableDll(const std::string& dll_name) {

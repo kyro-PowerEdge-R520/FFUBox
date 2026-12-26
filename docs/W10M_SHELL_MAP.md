@@ -276,3 +276,49 @@ Because `StartHost.exe` hits the out-of-process `CoreMessagingRegistrar` RPC pro
 1. **In-process CoreUI/UIX seam (recommended for fast first pixels)**: Implement an HLE shim for `CoreMessaging.dll` (`CoreUICreate`, `CoreUICreateClientWindowIDManager`) and `dwmmobile.dll!InitializeBridgedDWM` — or launch a real `CoreMessagingRegistrar` host process — so `UIXRender.dll` bypasses the ALPC broker wait and proceeds directly into `D3D11CreateDevice` / `D3D11CreateDeviceAndSwapChain` / `CreateDXGIFactory1`.
 2. **Graphics presentation seam (Vulkan + Android `SurfaceView`)**: Intercept `dxgi.dll!CreateDXGIFactory1` / `d3d11.dll!D3D11CreateDevice` / `D3D11CreateDeviceAndSwapChain` (and `dwmmobile.dll!InitializeBridgedDWM` if used instead of a direct DXGI swap chain) to back rendering with Vulkan (`VK_KHR_android_surface`) on Android `SurfaceView`.
 
+## 10. Phase 5A: Tier-3 HLE Export Patcher (`SVC #0xFE`), `CoreMessaging` Unblock, `SpContextRun`, & Adaptive Icon
+
+### 1. Tier-3 Native HLE Export Thunk Patcher
+- Added `ThunkRegistry::RegisterThunkAndGetId(...)` in [thunk_registry.h](file:///Users/kyro/Downloads/FFUBox/core/include/ffubox/thunk_registry.h) / [thunk_registry.cpp](file:///Users/kyro/Downloads/FFUBox/core/src/thunk_registry.cpp).
+- Added opt-in `HleExportPatcher` in [hle_thunk.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/hle_thunk.h) / [hle_thunk.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/hle_thunk.cpp) (linked in `kernel_nt32/CMakeLists.txt`).
+  - Wired into `Nt32Kernel::HlePatcher()` and invoked from `NtMapViewOfSection(IMAGE)` in [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp).
+  - Patches only explicitly registered `(dll_name, export_name)` entries with an 8-byte Thumb-2 trampoline (`MOVW R12, #thunk_id; SVC #0xFE; BX LR`) and invalidates Dynarmic's JIT cache (`cpu->InvalidateCache`).
+  - Leaves unregistered modules and existing binaries (`BootPrep.exe`, `fltMC.exe`, `sihost.exe`) 100% untouched.
+
+### 2. `CoreMessagingRegistrar` Protocol Analysis & Fallback Decision
+- Disassembly of `CoreMessaging.dll+0x1f21c` / `+0x1d9f4` / `+0x1daf0` / `+0x1ddbc` / `+0x1f76c` confirmed the `PORT_MESSAGE32` + RPC reply header:
+  - `reply+0x40` (`uint32_t`): `rpc_total_len` (`<= payload_len`, `>= 8`)
+  - `reply+0x44` (`uint8_t`): protocol version (`1`)
+  - `reply+0x46` (`uint16_t`): method ID
+- Updated the `NtAlpcSendWaitReceivePort` responder in `nt_kernel.cpp` to emit `ver=1, method=0` and extended request payload logging to 20 words (client sends `[8, 1, 1, 20000]`).
+- Enumerating `CoreMessaging.dll` strings revealed **40+ RPC methods** on `CoreMessagingRegistrar` (`Registrar_RegisterAlpcPort`, `Registrar_CreateContextForNewThread1/2`, `Registrar_PrepareConnection1/2`, `Registrar_RegisterConversation1..6`, `Registrar_CompleteCrossProcConnection`, `WindowIDManager_AllocateWindowID`, etc.).
+- Per the Phase 5A fallback plan, opted into HLE export thunks inside `test_w10m_shell` (only for `label == "starthost"`) for:
+  - `CoreMessaging.dll!CoreUICreate`
+  - `CoreMessaging.dll!CoreUICreateClientWindowIDManager`
+  - `CoreUIComponents.dll!CoreUIClientCreate`, `CoreUIFactoryCreate`, `CoreUIServerCreate`
+  - Logging hooks for `dwmmobile.dll!InitializeBridgedDWM`, `dxgi.dll!CreateDXGIFactory1`, `d3d11.dll!D3D11CreateDevice`, `d3d11.dll!D3D11CreateDeviceAndSwapChain`
+
+### 3. Live `StartHost.exe` Execution Trace Past `CoreUICreate` Into `SpContextRun`
+Observed sequence in `test_w10m_shell` (`fastmem=true`, `threads=1`, `exit=0x0`, `Watchdog timeout=no`):
+1. `UIXRender.dll+0x53b4e` -> `CoreMessaging.dll!CoreUICreate(out=0xfff758, a1=0x10c43a0, a2=0x1)` -> `fake=0x7fd01000` (`S_OK`)
+2. `ICoreUI::vtable[10]` (`lr=0x1691657`) and `ICoreUI::vtable[9]` (`lr=0x16912c1`) -> `S_OK`
+3. `UIXRender.dll+0x41236` -> `CoreMessaging.dll!CoreUICreate(out=0x23614d8)` -> `fake=0x7fd01400` (`S_OK`)
+4. `ICoreUI::vtable[5](a1=0x23614dc, lr=0x1f41251)` -> `S_OK`
+5. `UIXRender.dll+0x41262` -> `CoreUIComponents.dll!CoreUIClientCreate(out=0x23614e0)` -> `fake=0x7fd01800` (`S_OK`)
+6. `CoreUIClientCreate::vtable[3](lr=0x1f41279)` -> `S_OK`
+7. `UIXRender.dll+0x4128a` -> `CoreMessaging.dll!CoreUICreateClientWindowIDManager(out=0x23614e4)` -> `fake=0x7fd01c00` (`S_OK`)
+8. `ICoreUI::vtable[11]` x2 (`lr=0x1f412a7`, `0x1f412c1`) -> `S_OK`
+9. **`NtCreateThreadEx(tid=108, start=UIXRender.dll+0x4c6f8, arg=0x23615b8, teb=0x7fc00000)`** — `StartHost.exe` spawns its real `UIXRender` worker thread!
+10. Worker thread `tid=108` creates its own `CoreUICreate` (`0x7fd02000`), `CoreUIClientCreate` (`0x7fd02400`), and `CoreUICreateClientWindowIDManager` (`0x7fd02800`), signals readiness event `0x394`, and enters **`UIXRender.dll!SpContextRun` (`+0x4c731`) -> `ICoreUI::vtable[28]` (`+0x70`, main message pump)**.
+11. Main thread `tid=104` calls `ICoreUI::vtable[21]` (writes task buffer struct pointer to out-param `arg4`) repeatedly (`UIXn.dll+0x10a03`, `+0x1cf8f`) to enqueue UI/render tasks.
+12. `dwmmobile.dll`, `dxgi.dll`, and `d3d11.dll` were **not yet invoked** during this run because `ICoreUI::vtable[21]`/`vtable[28]` do not yet dispatch queued guest callbacks — this is the exact Phase 5B seam (in-process `ICoreUI` task dispatcher -> `UIXRender` -> `dwmmobile`/`DXGI`/`D3D11` -> Vulkan `SurfaceView`).
+- **Verification**:
+  - `test_phase0_phase1`: PASS
+  - `test_real_ntdll` (`FFUBOX_FASTMEM=0` and `1`): PASS
+  - `test_w10m_shell`: `sihost.exe` `exit=0x0` (`909` syscalls, `0` unimpl NT, `3` win32k, `40` modules); `StartHost.exe` `exit=0x0` (`1,667` syscalls, `0` unimpl NT, `6` win32k, `80` modules, `1` worker thread, `Watchdog timeout=no`). Note: after `vtable[28]` returns `E_ABORT` on the 5th iteration to end the probe cleanly, `tid=104` hits a benign shutdown write fault at `UIXn.dll+0x875f4` (`VA=0x0`).
+
+### 4. Android Adaptive Launcher Icon (`icon.svg`)
+- Converted repo-root [icon.svg](file:///Users/kyro/Downloads/FFUBox/icon.svg) (`256×256`) into [ic_launcher_foreground.xml](file:///Users/kyro/Downloads/FFUBox/android/app/src/main/res/drawable/ic_launcher_foreground.xml) (`108×108` `VectorDrawable`) scaled via `<group android:translateX="21" android:translateY="21" android:scaleX="0.2578125" android:scaleY="0.2578125">` into the `66×66` adaptive icon safe zone over `#000000`.
+- Verified Android build: `./android/gradlew -p android assembleDebug` -> `BUILD SUCCESSFUL`.
+
+

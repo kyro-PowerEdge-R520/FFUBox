@@ -2,6 +2,7 @@
 
 #include "ffubox/cpu_backend.h"
 #include "ffubox/guest_arena.h"
+#include "ffubox/nt32/hle_thunk.h"
 #include "ffubox/nt32/pe_loader.h"
 #include "ffubox/nt32/ssn_extractor.h"
 #include "ffubox/nt32/win32k.h"
@@ -182,6 +183,7 @@ public:
     void HandleSvc(CpuContext& ctx, uint32_t svc_imm);
 
     CpuBackend* Cpu() { return cpu_.get(); }
+    HleExportPatcher& HlePatcher() { return hle_patcher_; }
     bool DidTerminate() const { return terminated_.load(std::memory_order_acquire); }
     bool HitUnimpl() const { return hit_unimpl_.load(std::memory_order_acquire); }
     std::string LastUnimplLine() const;
@@ -277,6 +279,7 @@ private:
     std::unordered_map<std::string, OverlayRegValue> overlay_reg_values_;
 
     std::vector<MappedImageInfo> mapped_images_;
+    HleExportPatcher hle_patcher_;
     Win32kSubsystem win32k_;
 
     std::vector<SyscallTraceEntry> unimpl_nt_list_;
