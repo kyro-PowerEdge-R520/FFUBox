@@ -293,6 +293,14 @@ uint32_t Nt32Kernel::AllocHandle(KernelHandleObject obj) {
     return AllocHandlePtr(std::make_shared<KernelHandleObject>(std::move(obj)));
 }
 
+uint32_t Nt32Kernel::CreateSyntheticEvent(bool manual_reset, bool initial_state) {
+    KernelHandleObject ev;
+    ev.kind = KernelHandleObject::Kind::Event;
+    ev.manual_reset = manual_reset;
+    ev.signaled = initial_state;
+    return AllocHandle(std::move(ev));
+}
+
 uint32_t Nt32Kernel::AllocHandlePtr(std::shared_ptr<KernelHandleObject> obj) {
     std::lock_guard<std::mutex> lock(handles_mutex_);
     const uint32_t h = next_handle_;
@@ -2522,6 +2530,14 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         return STATUS_SUCCESS;
     });
 
+    RegisterSyscall("NtNotifyChangeKey", [](CpuContext&, GuestArena&) -> NtStatus {
+        return 0x00000103u; // STATUS_PENDING (async registry watch stub)
+    });
+
+    RegisterSyscall("NtQueryMultipleValueKey", [](CpuContext&, GuestArena&) -> NtStatus {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    });
+
     RegisterSyscall("NtQueryValueKey", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
         const uint32_t h = ReadSyscallArg(ctx, 0);
         const GuestAddr val_name_ptr = ReadSyscallArg(ctx, 1);
@@ -2744,6 +2760,20 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             return s.size() >= suffix.size() &&
                    s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
         };
+        if ((name_lc == "asynckeystatetrackersharedmemory" ||
+             ends_with(name_lc, "\\asynckeystatetrackersharedmemory")) && out_handle_ptr != 0) {
+            KernelHandleObject sec;
+            sec.kind = KernelHandleObject::Kind::Section;
+            sec.section_is_image = false;
+            sec.section_max_size = kGuestPageSize;
+            sec.path_or_key = "AsyncKeyStateTrackerSharedMemory";
+            sec.file_bytes.assign(kGuestPageSize, 0);
+            const uint32_t h = AllocHandle(std::move(sec));
+            arena.WriteValue(out_handle_ptr, h);
+            Logger::Instance().Log(LogTag::SYSCALL,
+                "  NtOpenSection name=\"" + name + "\" -> AsyncKeyStateTrackerSharedMemory handle=0x" + std::to_string(h));
+            return STATUS_SUCCESS;
+        }
         if ((name_lc == "dbwin_buffer" || ends_with(name_lc, "\\dbwin_buffer")) && out_handle_ptr != 0) {
             KernelHandleObject sec;
             sec.kind = KernelHandleObject::Kind::Section;

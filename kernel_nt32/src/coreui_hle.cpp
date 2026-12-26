@@ -16,9 +16,9 @@ namespace {
 constexpr GuestAddr kFakeComPoolBase   = 0x7FB20000u; // Free slot between GDI table (..0x7FB10000) and worker TEBs (0x7FC00000..)
 constexpr uint32_t  kFakeComPoolSize   = 0x000A0000u; // 640 KB total (0x7FB20000..0x7FBC0000)
 constexpr GuestAddr kDispatchLoopVa    = kFakeComPoolBase + 0x200u;
-constexpr uint32_t  kComObjPoolEndOff  = 0x00010000u; // 0x7FB21000..0x7FB2FFFF
-constexpr GuestAddr kMsgBufPoolBase    = kFakeComPoolBase + 0x00010000u;
-constexpr uint32_t  kMsgBufPoolSize    = 0x00090000u; // 576 KB ring (0x7FB30000..0x7FBBFFFF)
+constexpr uint32_t  kComObjPoolEndOff  = 0x00040000u; // 0x7FB21000..0x7FB5FFFF
+constexpr GuestAddr kMsgBufPoolBase    = kFakeComPoolBase + kComObjPoolEndOff;
+constexpr uint32_t  kMsgBufPoolSize    = kFakeComPoolSize - kComObjPoolEndOff; // 384 KB ring (0x7FB60000..0x7FBBFFFF)
 
 constexpr uint32_t S_OK                 = 0x00000000u;
 constexpr uint32_t E_NOINTERFACE        = 0x80004002u;
@@ -372,7 +372,47 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
     }
 
     if (slot == 0) {
-        if (std::strcmp(tag, "CoreUIConnection") == 0) {
+        if (std::strcmp(tag, "ID3D11DeviceContext") == 0 && slot == 14) {
+        // ID3D11DeviceContext::Map(this, pResource, Subresource, MapType, MapFlags, pMappedResource)
+        const GuestAddr p_mapped = tc.ReadArgU32(5);
+        if (p_mapped != 0) {
+            const GuestAddr data_va = AllocMsgBuffer(0x4000u);
+            const uint32_t mapped[3] = {data_va, 0x1000u, 0x4000u};
+            tc.Arena().WriteDirect(p_mapped, mapped, sizeof(mapped));
+        }
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "ID3D11Device") == 0) {
+            // Return an IDXGIDevice-capable fake object (supports slot 6 = GetParent)
+            // or self for other interfaces (e.g. ID3D11Device1).
+            const GuestAddr ret_obj = MakeFakeComObject("IDXGIDevice", 32);
+            if (a2 != 0) tc.Arena().WriteValue(a2, ret_obj);
+            std::ostringstream oss;
+            oss << "[HLE-GFX] ID3D11Device::QueryInterface(riid=0x" << std::hex << a1
+                << ", ppv=0x" << a2 << ", lr=" << kernel_->SymbolizeAddress(lr)
+                << ") -> fake=0x" << ret_obj << " (S_OK)";
+            Logger::Instance().Log(LogTag::THUNK, oss.str());
+            std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (std::strcmp(tag, "ID3D11DeviceContext") == 0 ||
+            std::strcmp(tag, "ID3D11Texture2D") == 0 ||
+            std::strcmp(tag, "ID3D11Resource") == 0 ||
+            std::strcmp(tag, "IDXGIDevice") == 0 ||
+            std::strcmp(tag, "IDXGIAdapter1") == 0 ||
+            std::strcmp(tag, "IDXGIOutput") == 0 ||
+            std::strncmp(tag, "IDXGISwapChain", 14) == 0 ||
+            std::strncmp(tag, "IDXGIFactory", 12) == 0) {
+            if (a2 != 0) tc.Arena().WriteValue(a2, this_va);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (std::strcmp(tag, "CoreUIConnection") == 0 ||
+            std::strcmp(tag, "CoreUIClientWindow") == 0 ||
+            std::strcmp(tag, "CoreUIHelper") == 0) {
             if (a2 != 0) tc.Arena().WriteValue(a2, this_va);
             tc.SetReturnU32(S_OK);
             return;
@@ -390,6 +430,13 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
     }
 
     if (is_coreui) {
+        if (slot == 3) {
+            // ICoreUI::vtable[3](this, &out_helper_obj)
+            const GuestAddr fake = MakeFakeComObject("CoreUIHelper", 32);
+            if (a1 != 0) tc.Arena().WriteValue(a1, fake);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
         if (slot == 5) {
             // ICoreUI::vtable[5](this, &out_endpoint_id)
             uint32_t id = 0;
@@ -466,6 +513,13 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             Logger::Instance().Log(LogTag::THUNK, oss.str());
             std::fprintf(stderr, "  %s\n", oss.str().c_str());
 
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 13) {
+            // ICoreUI::vtable[13](this, id, &out_helper_obj)
+            const GuestAddr fake = MakeFakeComObject("CoreUIHelper", 32);
+            if (a2 != 0) tc.Arena().WriteValue(a2, fake);
             tc.SetReturnU32(S_OK);
             return;
         }
@@ -583,10 +637,76 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             tc.SetReturnU32(S_OK);
             return;
         }
-        if (slot == 22 || slot == 23 || slot == 24) {
+        if (slot == 22 || slot == 23) {
             // Possible explicit commit / flush slots: commit caller's pending message immediately.
             CommitPendingForCaller(CurrentCallerKey());
             tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 24) {
+            // ICoreUI::vtable[24](this, target_handler_id, src_buf, msg_size, arg4, arg5, &out_handle)
+            // Allocates a shared buffer copy (used by UIXn to pass HLSL/DXBC blobs to UIXRender).
+            CommitPendingForCaller(CurrentCallerKey());
+            const GuestAddr src_buf = a2;
+            const uint32_t msg_size = a3;
+            const GuestAddr out_handle_ptr = tc.ReadArgU32(6);
+            GuestAddr copy_va = 0;
+            uint32_t handle = 0;
+            if (src_buf != 0 && msg_size > 0 && msg_size <= kMsgBufPoolSize) {
+                copy_va = AllocMsgBuffer(msg_size);
+                if (copy_va != 0) {
+                    std::vector<uint8_t> tmp(msg_size, 0);
+                    tc.Arena().Read(src_buf, tmp.data(), msg_size);
+                    tc.Arena().WriteDirect(copy_va, tmp.data(), msg_size);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                handle = next_id_++;
+                shared_bufs_[handle] = SharedBuf{copy_va, msg_size};
+            }
+            if (out_handle_ptr != 0) {
+                tc.Arena().WriteValue(out_handle_ptr, handle);
+            }
+            if (count <= 20) {
+                std::ostringstream oss;
+                oss << "[HLE-COM]   -> vtable[24] shared_buf handle=0x" << std::hex << handle
+                    << " src=0x" << src_buf << " copy=0x" << copy_va
+                    << " sz=0x" << msg_size << " -> *0x" << out_handle_ptr;
+                Logger::Instance().Log(LogTag::THUNK, oss.str());
+                std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            }
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 25) {
+            // ICoreUI::vtable[25](this, handle, &out_buf_ptr, &out_size)
+            SharedBuf sb{};
+            bool found = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                auto it = shared_bufs_.find(a1);
+                if (it != shared_bufs_.end()) {
+                    sb = it->second;
+                    found = true;
+                }
+            }
+            if (found) {
+                if (a2 != 0) tc.Arena().WriteValue(a2, sb.buf_va);
+                if (a3 != 0) tc.Arena().WriteValue(a3, sb.size);
+                if (count <= 20) {
+                    std::ostringstream oss;
+                    oss << "[HLE-COM]   -> vtable[25] resolved handle=0x" << std::hex << a1
+                        << " -> buf=0x" << sb.buf_va << " sz=0x" << sb.size;
+                    Logger::Instance().Log(LogTag::THUNK, oss.str());
+                    std::fprintf(stderr, "  %s\n", oss.str().c_str());
+                }
+                tc.SetReturnU32(S_OK);
+            } else {
+                if (a2 != 0) tc.Arena().WriteValue(a2, 0u);
+                if (a3 != 0) tc.Arena().WriteValue(a3, 0u);
+                tc.SetReturnU32(E_ABORT);
+            }
             return;
         }
         if (slot == 29) {
@@ -633,6 +753,160 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         }
     }
 
+    if (std::strcmp(tag, "CoreUIClientCreate") == 0 && slot == 4) {
+        // CoreUIClientCreate::vtable[4](this, callback_obj, window_id, a3, arg4, &out_client_window)
+        const GuestAddr out_ptr = tc.ReadArgU32(5);
+        const GuestAddr fake_win = MakeFakeComObject("CoreUIClientWindow", 32);
+        if (out_ptr != 0) tc.Arena().WriteValue(out_ptr, fake_win);
+
+        GuestAddr owner_coreui = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = coreui_by_thread_.find(CurrentCallerKey());
+            if (it != coreui_by_thread_.end()) {
+                owner_coreui = it->second;
+            }
+        }
+        GuestAddr cb_vtbl = 0;
+        GuestAddr cb_fn = 0;
+        GuestAddr cb_fn4 = 0;
+        if (a1 != 0) {
+            tc.Arena().ReadValue(a1, cb_vtbl);
+            if (cb_vtbl != 0) {
+                tc.Arena().ReadValue(cb_vtbl + 12u, cb_fn);
+                tc.Arena().ReadValue(cb_vtbl + 16u, cb_fn4);
+            }
+        }
+        if (owner_coreui != 0 && cb_fn != 0) {
+            QueuedTask task;
+            task.target_coreui = owner_coreui;
+            task.target_handler_id = 0;
+            task.callback_fn = cb_fn & ~1u;
+            task.callback_ctx = a1;
+            task.buf_va = 0;
+            task.msg_size = 0;
+            EnqueueTask(task);
+        }
+        if (owner_coreui != 0 && cb_fn4 != 0) {
+            QueuedTask task4;
+            task4.target_coreui = owner_coreui;
+            task4.target_handler_id = 0;
+            task4.callback_fn = cb_fn4 & ~1u;
+            task4.callback_ctx = a1;
+            task4.buf_va = 1u; // event_type = 1 (unsuspend -> calls vtable[8])
+            task4.msg_size = 0;
+            EnqueueTask(task4);
+        }
+        std::ostringstream oss;
+        oss << "[HLE-COM]   -> CoreUIClientCreate::vtable[4] created CoreUIClientWindow=0x"
+            << std::hex << fake_win << " -> *0x" << out_ptr
+            << " cb_obj=0x" << a1 << " cb_fn=" << kernel_->SymbolizeAddress(cb_fn)
+            << " owner=0x" << owner_coreui << " (S_OK)";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "CoreUIClientWindow") == 0) {
+        if (slot == 3) {
+            uint32_t id = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                id = next_id_++;
+            }
+            if (a1 != 0) tc.Arena().WriteValue(a1, id);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 8) {
+            // GetActive/Unsuspended(this, &out_bool) -> 1
+            if (a1 != 0) {
+                const uint8_t active = 1;
+                tc.Arena().WriteDirect(a1, &active, 1);
+            }
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 10) {
+            // GetHwnd(this, &out_hwnd)
+            if (a1 != 0) tc.Arena().WriteValue(a1, 0x00010001u);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 11) {
+            // GetSize(this, &out_size) -> {width=1440, height=2560}
+            if (a1 != 0) {
+                tc.Arena().WriteValue(a1 + 0, 1440u);
+                tc.Arena().WriteValue(a1 + 4, 2560u);
+            }
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 12) {
+            // GetVisible(this, &out_visible)
+            if (a1 != 0) {
+                const uint8_t vis = 1;
+                tc.Arena().WriteDirect(a1, &vis, 1);
+            }
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "CoreUIHelper") == 0) {
+        if (slot == 3) {
+            uint32_t id = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                id = next_id_++;
+            }
+            if (a3 != 0) tc.Arena().WriteValue(a3, id);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 15) {
+            uint32_t id = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                id = next_id_++;
+            }
+            if (a1 != 0) tc.Arena().WriteValue(a1, id);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "CoreUIClientCreate") == 0 && slot == 12) {
+        // CoreUIClientCreate::vtable[12](this, a1, a2, &out_obj) (UIXMobile.dll+0x16532)
+        const GuestAddr fake = MakeFakeComObject("CoreUIHelper", 32);
+        if (a3 != 0) tc.Arena().WriteValue(a3, fake);
+        std::ostringstream oss;
+        oss << "[HLE-COM]   -> CoreUIClientCreate::vtable[12] created fake=0x"
+            << std::hex << fake << " -> *0x" << a3 << " (S_OK)";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "CoreUIClientCreate") == 0 && slot == 9) {
+        // CoreUIClientCreate::vtable[9](this, a1, &out_obj) (UIXMobile.dll+0x1e3a8)
+        const GuestAddr fake = MakeFakeComObject("CoreUIConnection", 64);
+        if (a2 != 0) tc.Arena().WriteValue(a2, fake);
+        std::ostringstream oss;
+        oss << "[HLE-COM]   -> CoreUIClientCreate::vtable[9] created fake=0x"
+            << std::hex << fake << " -> *0x" << a2 << " (S_OK)";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
     if (std::strcmp(tag, "CoreUIClientCreate") == 0 && slot == 7) {
         const GuestAddr fake = MakeFakeComObject("CoreUISecurity", 16);
         if (a1 != 0) tc.Arena().WriteValue(a1, fake);
@@ -641,8 +915,37 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
     }
 
     const bool is_factory = (std::strcmp(tag, "CoreUIFactoryCreate") == 0);
+    if (is_factory && slot == 3) {
+        // CoreUIFactoryCreate::vtable[3](this, iid_or_name, &out_id)
+        uint32_t id = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            id = next_id_++;
+        }
+        if (a2 != 0) tc.Arena().WriteValue(a2, id);
+        std::ostringstream oss;
+        oss << "[HLE-COM]   -> CoreUIFactoryCreate::vtable[3] out_id=0x"
+            << std::hex << id << " -> *0x" << a2 << " (S_OK)";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+    if (is_factory && slot == 4) {
+        // CoreUIFactoryCreate::vtable[4](this, a1, a2, a3, arg4, arg5, &out_obj)
+        const GuestAddr out_ptr = tc.ReadArgU32(6);
+        const GuestAddr fake = MakeFakeComObject("CoreUIConnection", 64);
+        if (out_ptr != 0) tc.Arena().WriteValue(out_ptr, fake);
+        std::ostringstream oss;
+        oss << "[HLE-COM]   -> CoreUIFactoryCreate::vtable[4] created fake=0x"
+            << std::hex << fake << " -> *0x" << out_ptr << " (S_OK)";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(S_OK);
+        return;
+    }
     if (is_factory && slot == 5) {
-        const GuestAddr fake = MakeFakeComObject("CoreUIConnection", 32);
+        const GuestAddr fake = MakeFakeComObject("CoreUIConnection", 64);
         if (a3 != 0) tc.Arena().WriteValue(a3, fake);
         std::ostringstream oss;
         oss << "[HLE-COM]   -> CoreUIFactoryCreate::vtable[5] created fake=0x"
@@ -686,6 +989,194 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
                     std::fprintf(stderr, "  %s\n", oss.str().c_str());
                 }
             }
+        }
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "ID3D11DeviceContext") == 0 && slot == 14) {
+        // ID3D11DeviceContext::Map(this, pResource, Subresource, MapType, MapFlags, pMappedResource)
+        const GuestAddr p_mapped = tc.ReadArgU32(5);
+        if (p_mapped != 0) {
+            const GuestAddr data_va = AllocMsgBuffer(0x4000u);
+            const uint32_t mapped[3] = {data_va, 0x1000u, 0x4000u};
+            tc.Arena().WriteDirect(p_mapped, mapped, sizeof(mapped));
+        }
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "ID3D11Device") == 0) {
+        if (slot >= 3 && slot <= 10) {
+            // CreateBuffer/Texture1D/2D/3D/SRV/UAV/RTV/DSV(..., ppOut at arg3)
+            const GuestAddr fake_res = MakeFakeComObject("ID3D11Resource", 32);
+            if (a3 != 0) tc.Arena().WriteValue(a3, fake_res);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 11) {
+            // CreateInputLayout(descs, num, bytecode, len, ppInputLayout at arg5)
+            const GuestAddr pp_out = tc.ReadArgU32(5);
+            const GuestAddr fake_res = MakeFakeComObject("ID3D11Resource", 16);
+            if (pp_out != 0) tc.Arena().WriteValue(pp_out, fake_res);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 12 || slot == 13 || slot == 15 || slot == 16 || slot == 17) {
+            // CreateVertex/Geometry/Pixel/Hull/DomainShader(bytecode, len, linkage, ppShader at arg4)
+            const GuestAddr pp_out = tc.ReadArgU32(4);
+            const GuestAddr fake_res = MakeFakeComObject("ID3D11Resource", 16);
+            if (pp_out != 0) tc.Arena().WriteValue(pp_out, fake_res);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot >= 18 && slot <= 22) {
+            // CreateBlend/DepthStencil/Rasterizer/SamplerState/Query(pDesc, ppOut at arg2)
+            const GuestAddr fake_res = MakeFakeComObject("ID3D11Resource", 16);
+            if (a2 != 0) tc.Arena().WriteValue(a2, fake_res);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 29) {
+            // CheckFormatSupport(this, Format, pFormatSupport)
+            if (a2 != 0) tc.Arena().WriteValue(a2, 0x00000020u);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 38) {
+            // GetFeatureLevel(this)
+            tc.SetReturnU32(D3D_FL_11_0);
+            return;
+        }
+        if (slot == 40) {
+            // GetImmediateContext(this, ppImmediateContext)
+            const GuestAddr ctx = MakeFakeComObject("ID3D11DeviceContext", 144);
+            if (a1 != 0) tc.Arena().WriteValue(a1, ctx);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "IDXGIDevice") == 0 && slot == 6) {
+        // GetParent(this, riid, ppParent) -> IDXGIAdapter1
+        const GuestAddr fake_adapter = MakeFakeComObject("IDXGIAdapter1", 16);
+        if (a2 != 0) tc.Arena().WriteValue(a2, fake_adapter);
+        std::ostringstream oss;
+        oss << "[HLE-GFX] IDXGIDevice::GetParent(riid=0x" << std::hex << a1
+            << ", ppParent=0x" << a2 << ", lr=" << kernel_->SymbolizeAddress(lr)
+            << ") -> IDXGIAdapter1=0x" << fake_adapter << " (S_OK)";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "IDXGIAdapter1") == 0 && slot == 6) {
+        // GetParent(this, riid, ppParent) -> IDXGIFactory2
+        const GuestAddr fake_fac = MakeFakeComObject("IDXGIFactory2", 28);
+        if (a2 != 0) tc.Arena().WriteValue(a2, fake_fac);
+        std::ostringstream oss;
+        oss << "[HLE-GFX] IDXGIAdapter1::GetParent(riid=0x" << std::hex << a1
+            << ", ppParent=0x" << a2 << ", lr=" << kernel_->SymbolizeAddress(lr)
+            << ") -> IDXGIFactory2=0x" << fake_fac << " (S_OK)";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "IDXGIAdapter1") == 0 && slot == 7) {
+        // IDXGIAdapter::EnumOutputs(this, Output, ppOutput)
+        if (a1 == 0) {
+            const GuestAddr fake_out = MakeFakeComObject("IDXGIOutput", 24);
+            if (a2 != 0) tc.Arena().WriteValue(a2, fake_out);
+            std::ostringstream oss;
+            oss << "[HLE-GFX] IDXGIAdapter1::EnumOutputs(idx=0, ppOutput=0x" << std::hex << a2
+                << ", lr=" << kernel_->SymbolizeAddress(lr)
+                << ") -> fake=0x" << fake_out << " (S_OK)";
+            Logger::Instance().Log(LogTag::THUNK, oss.str());
+            std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            tc.SetReturnU32(S_OK);
+        } else {
+            tc.SetReturnU32(DXGI_ERROR_NOT_FOUND);
+        }
+        return;
+    }
+
+    if (std::strcmp(tag, "IDXGIOutput") == 0 && slot == 8) {
+        // IDXGIOutput::GetDisplayModeList(this, EnumFormat, Flags, pNumModes, pDesc)
+        const GuestAddr p_num_modes = a3;
+        const GuestAddr p_desc = tc.ReadArgU32(4);
+        if (p_num_modes != 0) tc.Arena().WriteValue(p_num_modes, 1u);
+        if (p_desc != 0) {
+            // DXGI_MODE_DESC (28 bytes)
+            const uint32_t mode[7] = {
+                1440u, // Width
+                2560u, // Height
+                60u,   // RefreshRate.Numerator
+                1u,    // RefreshRate.Denominator
+                a1,    // Format
+                0u,    // ScanlineOrdering
+                0u,    // Scaling
+            };
+            tc.Arena().WriteDirect(p_desc, mode, sizeof(mode));
+        }
+        std::ostringstream oss;
+        oss << "[HLE-GFX] IDXGIOutput::GetDisplayModeList(fmt=" << std::dec << a1
+            << ", flags=0x" << std::hex << a2
+            << ", pNumModes=0x" << p_num_modes
+            << ", pDesc=0x" << p_desc
+            << ", lr=" << kernel_->SymbolizeAddress(lr) << ") -> 1 mode (1440x2560@60, S_OK)";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strncmp(tag, "IDXGISwapChain", 14) == 0) {
+        if (slot == 8 || slot == 22) {
+            // Present / Present1
+            if (count <= 5) {
+                std::ostringstream oss;
+                oss << "[HLE-GFX] " << tag << "::Present" << (slot == 22 ? "1" : "")
+                    << "(syncInterval=" << std::dec << a1
+                    << ", flags=0x" << std::hex << a2
+                    << ", lr=" << kernel_->SymbolizeAddress(lr) << ") -> S_OK";
+                Logger::Instance().Log(LogTag::THUNK, oss.str());
+                std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            }
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 9) {
+            // GetBuffer(this, Buffer, riid, ppSurface)
+            const GuestAddr fake_tex = MakeFakeComObject("ID3D11Texture2D", 48);
+            if (a3 != 0) tc.Arena().WriteValue(a3, fake_tex);
+            if (count <= 5) {
+                std::ostringstream oss;
+                oss << "[HLE-GFX] " << tag << "::GetBuffer(idx=" << std::dec << a1
+                    << ", riid=0x" << std::hex << a2 << ", ppSurf=0x" << a3
+                    << ", lr=" << kernel_->SymbolizeAddress(lr) << ") -> ID3D11Texture2D=0x"
+                    << fake_tex << " (S_OK)";
+                Logger::Instance().Log(LogTag::THUNK, oss.str());
+                std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            }
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 33) {
+            // IDXGISwapChain2::GetFrameLatencyWaitableObject(this) -> real signaled Event handle
+            uint32_t h = kernel_->CreateSyntheticEvent(/*manual_reset=*/true, /*initial_state=*/true);
+            std::ostringstream oss;
+            oss << "[HLE-GFX] " << tag << "::GetFrameLatencyWaitableObject(this=0x"
+                << std::hex << this_va << ", lr=" << kernel_->SymbolizeAddress(lr)
+                << ") -> handle=0x" << h;
+            Logger::Instance().Log(LogTag::THUNK, oss.str());
+            std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            tc.SetReturnU32(h);
+            return;
         }
         tc.SetReturnU32(S_OK);
         return;
@@ -740,7 +1231,7 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         if (slot == 10) {
             // CreateSwapChain(this, pDevice, pDesc, ppSwapChain)
             dxgi_calls_.fetch_add(1, std::memory_order_release);
-            const GuestAddr fake_sc = MakeFakeComObject("IDXGISwapChain", 20);
+            const GuestAddr fake_sc = MakeFakeComObject("IDXGISwapChain", 48);
             if (a3 != 0) tc.Arena().WriteValue(a3, fake_sc);
             std::ostringstream oss;
             oss << "[HLE-GFX] " << tag << "::CreateSwapChain(dev=0x" << std::hex << a1
@@ -1069,7 +1560,7 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
             oss << "]";
         }
         const GuestAddr fake_dev = MakeFakeComObject("ID3D11Device", 48);
-        const GuestAddr fake_ctx = MakeFakeComObject("ID3D11DeviceContext", 64);
+        const GuestAddr fake_ctx = MakeFakeComObject("ID3D11DeviceContext", 144);
         if (pp_dev != 0) tc.Arena().WriteValue(pp_dev, fake_dev);
         if (pp_ctx != 0) tc.Arena().WriteValue(pp_ctx, fake_ctx);
         if (p_fl != 0) tc.Arena().WriteValue(p_fl, D3D_FL_11_0);
@@ -1141,9 +1632,9 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
                 << ", swapEffect=" << swap_eff
                 << ", scFlags=0x" << std::hex << sc_flags << "}";
         }
-        const GuestAddr fake_sc = MakeFakeComObject("IDXGISwapChain", 20);
+        const GuestAddr fake_sc = MakeFakeComObject("IDXGISwapChain", 48);
         const GuestAddr fake_dev = MakeFakeComObject("ID3D11Device", 48);
-        const GuestAddr fake_ctx = MakeFakeComObject("ID3D11DeviceContext", 64);
+        const GuestAddr fake_ctx = MakeFakeComObject("ID3D11DeviceContext", 144);
         if (pp_sc != 0) tc.Arena().WriteValue(pp_sc, fake_sc);
         if (pp_dev != 0) tc.Arena().WriteValue(pp_dev, fake_dev);
         if (pp_ctx != 0) tc.Arena().WriteValue(pp_ctx, fake_ctx);

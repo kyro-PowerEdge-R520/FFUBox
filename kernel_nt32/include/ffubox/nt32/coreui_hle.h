@@ -64,6 +64,11 @@ private:
         GuestAddr callback_ctx = 0;
     };
 
+    struct SharedBuf {
+        GuestAddr buf_va = 0;
+        uint32_t size = 0;
+    };
+
     struct QueuedTask {
         GuestAddr target_coreui = 0;
         uint32_t target_handler_id = 0;
@@ -133,6 +138,7 @@ private:
     std::unordered_map<uint64_t, GuestAddr> coreui_by_thread_;
     std::unordered_map<uint32_t, RegisteredHandler> handlers_;
     std::unordered_map<GuestAddr, RegisteredTimer> timers_;
+    std::unordered_map<uint32_t, SharedBuf> shared_bufs_;
     std::unordered_map<GuestAddr, std::shared_ptr<CoreUiQueue>> queues_;
     std::unordered_map<uint64_t, PendingMsg> pending_by_caller_;
     std::unordered_map<std::string, uint32_t> slot_log_counts_;

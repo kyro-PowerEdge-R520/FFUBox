@@ -388,3 +388,58 @@ In [coreui_hle.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox
 - **`CoreUiHle Stats`**: `ICoreUI instances=2`, `Handlers reg=8`, `Msgs enqueued=66`, `Msgs dispatched=56`, `vtable[28] enters=64`, `dwmmobile=0`, `dxgi=0`, `d3d11=0`.
 - **Breakthrough**: `StartHost.exe` passes the `0xc0010` sync, sets its real **`1440×2560` display size** (`hdr=[0x2b, 0x1000024, 0x5a0, 0xa00]`), constructs visual tree `0x1000024..0x1000027`, loads **`inputhost.dll`**, and enters **`TextInputFramework.dll`**.
 - **Current boundary (Phase 5B.3 seam)**: Before `UIXRender` invokes `dwmmobile.dll` / `DXGI` / `D3D11`, `tid=108` faults at `TextInputFramework.dll+0x1edf6` (`VA=0x0`, missing `TextInputFramework` server object from `CoreUIFactoryCreate::vtable[4]` / `CoreUIClientCreate`).
+
+## 13. Phase 5B.3: `TextInputFramework` Unblock & Live `DXGI` / `D3D11` / `IDXGISwapChain` Graphics Init
+
+### 1. Root Causes Cleared
+- **`TextInputFramework.dll` (100% unblocked)**:
+  - `TextInputFramework.dll+0x1edf6` (`VA=0x0`): `CoreUIFactoryCreate::vtable[4]` (`TextInputFramework.dll+0x1e64e`) expects a COM out-object at `arg6` (`tc.ReadArgU32(6)`), preceded by `CoreUIFactoryCreate::vtable[3]` (`out_id` at `a2`). Implemented both in [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp) and expanded `kComObjPoolEndOff` from `0x10000` to `0x40000` (with adjusted `kMsgBufPoolBase`/`kMsgBufPoolSize`).
+  - `TextInputFramework.dll+0x31f9a` (`VA=0x0`): `OpenFileMappingW("AsyncKeyStateTrackerSharedMemory")` failed with `STATUS_OBJECT_NAME_NOT_FOUND`. Added a synthetic 4 KB `AsyncKeyStateTrackerSharedMemory` section in `NtOpenSection` ([nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp)).
+  - `TextInputFramework.dll+0x18456` (`PC=0x0`): called `CoreUIConnection::vtable[33]` (`ldr.w r4, [r4, #0x84]`). Bumped `CoreUIConnection` in `CoreUIFactoryCreate::vtable[4]`/`vtable[5]` from 32 to 64 slots.
+- **Shared shader blobs (`ICoreUI::vtable[24]` / `vtable[25]`)**:
+  - Added `SharedBuf` map (`shared_bufs_`) in [coreui_hle.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/coreui_hle.h) / [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp): `vtable[24]` copies `msg_size` bytes from `a2` and returns a handle at `arg6`; `vtable[25]` resolves `handle` to `{buf_va, size}`. Cleared the `D3DCompiler_47.dll+0x144402` (`DXBC`) read fault at `VA=0x4742fb0` — all 7 shared shader/effect blobs (`0x112..0x118`) now pass cleanly from `UIXn.dll` to `UIXRender.dll`.
+- **`UIXMobile.dll` / `AppChromeAPI.dll` chain**:
+  - `CoreUIClientCreate::vtable[9]` (`UIXMobile.dll+0x1e3aa`): returns a 64-slot `CoreUIConnection` at `a2` (eliminated `NtRaiseHardError(0xD00001AD)`).
+  - `ICoreUI::vtable[3]` / `vtable[13]` + `CoreUIHelper` (`slot 0` QI, `slot 3` & `slot 15` out-IDs) for `AppChromeAPI.dll!CreateAppChromeEx`.
+  - `CoreUIClientCreate::vtable[12]` (`UIXMobile.dll+0x16532`): returns a 32-slot `CoreUIHelper` at `a3` (eliminated `VA=0x0` fault at `UIXMobile.dll+0x16542`; `StartHost.exe` subsequently loads `UIXMobileRes.DLL`, opens `UIXMobileAssets1440x2560.DLL`, and spawns worker `tid=116` at `UIXMobile.dll+0x21294`).
+- **Window lifecycle & unsuspend (`UIXRender.dll+0x3c114 -> 0x3ce5c`)**:
+  - `CWindow` initializes `IsSuspended` (`+0x11a = 1, +0x11b = 1`) and skips `0x1003ce5c` until `callback_obj->vtable[4](1)` reads `CoreUIClientWindow::vtable[8] == 1`.
+  - Implemented `CoreUIClientCreate::vtable[4]` returning a 32-slot `CoreUIClientWindow` (`slot 0` QI, `slot 3` ID, `slot 8` active=`1`, `slot 10` hwnd=`0x10001`, `slot 11` size=`{1440, 2560}`, `slot 12` visible=`1`) and enqueuing both `callback_obj->vtable[3]()` (`UIXRender.dll+0x411f4`, sets `IsVisible=1`) and `callback_obj->vtable[4](1)` (unsuspends window).
+- **Kernel & Win32k additions**:
+  - `NtNotifyChangeKey` (`SSN=0x0108`) -> `STATUS_PENDING` (`0x00000103`) and `NtQueryMultipleValueKey` (`SSN=0x013e`) -> `STATUS_OBJECT_NAME_NOT_FOUND` in [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp).
+  - `NtUserEnumDisplaySettings` (`SSN=0x1014`, `MinUser.dll+0x19fb4`) in [win32k.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/win32k.cpp), filling `DEVMODEW` (`dmSize=0xDC`, `dmFields=0x005C0000`, `1440×2560`, `32 bpp`, `60 Hz`).
+  - `Nt32Kernel::CreateSyntheticEvent(manual_reset, initial_state)` ([nt_kernel.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/nt_kernel.h) / [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp)) backing `IDXGISwapChain2::GetFrameLatencyWaitableObject`.
+  - Diagnostic register dump (`LR`, `SP`, `R0..R3`) in `ExceptionRaised` ([cpu_dynarmic.cpp](file:///Users/kyro/Downloads/FFUBox/core/src/cpu_dynarmic.cpp)).
+
+### 2. Live Graphics Initialization Sequence & Parameters (Phase 5C Contract)
+`UIXRender.dll` uses direct `DXGI` / `D3D11` swapchain mode (`SpInCompositorMode == 0`) rather than `dwmmobile.dll` bridged mode (`dwmmobile calls = 0`):
+1. `dxgi.dll!CreateDXGIFactory1(riid=0x1f040d8, lr=UIXRender.dll+0x52ab0)` -> `S_OK`
+2. `IDXGIFactory1::EnumAdapters1(idx=0, lr=UIXRender.dll+0x52ac8)` -> `S_OK`
+3. `IDXGIAdapter1::EnumOutputs(idx=0, lr=UIXRender.dll+0x52ae0)` -> `S_OK`
+4. `IDXGIOutput::GetDisplayModeList(fmt=87 /* DXGI_FORMAT_B8G8R8A8_UNORM */, flags=0x2, lr=UIXRender.dll+0x52b00)` -> `1 mode (1440×2560@60, S_OK)`
+5. `d3d11.dll!D3D11CreateDevice(adapter=0x0, driverType=1 /* D3D_DRIVER_TYPE_HARDWARE */, sw=0x0, flags=0x20 /* D3D11_CREATE_DEVICE_BGRA_SUPPORT */, sdkVer=7, flCount=0, lr=UIXRender.dll+0x3d0f8)` -> `S_OK` (`D3D_FEATURE_LEVEL_11_0` = `0xB000`)
+6. `ID3D11Device::QueryInterface(riid=0x1f0f620, lr=UIXRender.dll+0x3d122)` -> `IDXGIDevice`
+7. `IDXGIDevice::GetParent(riid=0x1f0f610, lr=UIXRender.dll+0x3d15e)` -> `IDXGIAdapter1`
+8. `IDXGIAdapter1::GetParent(riid=0x1f0f600, lr=UIXRender.dll+0x3d17c)` -> `IDXGIFactory2`
+9. **`IDXGIFactory2::CreateSwapChain(dev=0x7fb28800, pDesc=0x2bdf990, ppSC=0x2df0d34, lr=UIXRender.dll+0x3d1a4)`**:
+   - `Width = 1440`, `Height = 2560`
+   - `Format = 87` (`DXGI_FORMAT_B8G8R8A8_UNORM`)
+   - `BufferCount = 3` (triple-buffered)
+   - `OutputWindow (hwnd) = 0x111`
+   - `Windowed = 1`
+   - `SwapEffect = 4` (`DXGI_SWAP_EFFECT_FLIP_DISCARD`)
+   - `Flags = 0x40` (`DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`)
+10. `ID3D11Device::QueryInterface(riid=0x1f0f5e0)` -> `IDXGIDevice1::SetMaximumFrameLatency(1)`
+11. `IDXGISwapChain2::GetFrameLatencyWaitableObject(lr=UIXRender.dll+0x3f6a2)` -> real signaled Event handle (`0x450`), `NtWaitForSingleObject(0x450, 0)` -> `WAIT_OBJECT_0`
+12. `ID3D11Device::GetFeatureLevel(slot 38, lr=UIXRender.dll+0x3d316)` -> `0xB000`
+13. Initial resource/state creation & 60 Hz frame-pacing loop:
+    - `ID3D11Device::CreateBuffer` (`slot 3`) × 3, `CreateTexture2D` (`slot 5`) × 2, `CreateShaderResourceView` (`slot 7`) × 2, `CreateRasterizerState` (`slot 20`) × 4, `CreateSamplerState` (`slot 21`) × 1, `CreateQuery` (`slot 22`) × 1, `CreatePredicate` (`slot 23`) × 1, `GetImmediateContext` (`slot 40`, 144-slot vtable with `Map` at `slot 14`).
+    - `IDXGISwapChain::GetFrameStatistics` (`slot 16`, `lr=UIXRender.dll+0x3f5fe`) and `GetLastPresentCount` (`slot 17`, `lr=UIXRender.dll+0x3f562`) polled at 60 Hz (`Δ = 0x28b04` = `166,668` 100 ns units).
+
+### 3. Live Probe Results (`test_w10m_shell`, `fastmem=true`)
+- **`sihost.exe`**: `terminated=yes exit=0x0 syscalls=920 unimpl_nt=0 win32k=3 modules=40`
+- **`StartHost.exe`**: `terminated=yes exit=0x0 syscalls=5460 unimpl_nt=0 win32k=8 modules=86 threads=3`
+- **`CoreUiHle Stats`**: `ICoreUI instances=2`, `Handlers reg=8`, `Msgs enqueued=217`, `Msgs dispatched=217`, `vtable[28] enters=864`, `dwmmobile=0`, `dxgi=2`, `d3d11=1`.
+- Zero faults, zero `UNIMPL` NT syscalls, clean exit on both binaries.
+
+**Ready for Phase 5C**: Back `D3D11CreateDevice` / `IDXGIFactory2::CreateSwapChain` (`1440×2560`, `B8G8R8A8_UNORM`, 3-buffer `FLIP_DISCARD`, waitable object) and `ID3D11Device*` / `ID3D11DeviceContext*` with Vulkan + Android `SurfaceView`.

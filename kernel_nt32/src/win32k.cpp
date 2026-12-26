@@ -19,6 +19,7 @@ constexpr uint32_t kDefaultPid           = 100u;
 // Known W10M 10586 ARMNT win32k SSNs discovered dynamically via MinUser/GDI32/dcomp probes
 constexpr uint32_t kSsnNtGdiDeleteObjectApp          = 0x1005u;
 constexpr uint32_t kSsnNtGdiOpenDCW                  = 0x1011u;
+constexpr uint32_t kSsnNtUserEnumDisplaySettings     = 0x1014u;
 constexpr uint32_t kSsnNtGdiGetCurrentDpiInfo         = 0x10FCu;
 constexpr uint32_t kSsnNtGdiGetDeviceCaps            = 0x10FDu;
 constexpr uint32_t kSsnNtGdiInit                     = 0x1102u;
@@ -113,6 +114,28 @@ bool Win32kSubsystem::DispatchSyscall(uint32_t ssn,
         case kSsnNtGdiDeleteObjectApp: {
             out_name = "NtGdiDeleteObjectApp";
             out_status = 1u;
+            return true;
+        }
+        case kSsnNtUserEnumDisplaySettings: {
+            out_name = "NtUserEnumDisplaySettings";
+            const GuestAddr p_devmode = ReadArg(ctx, arena, 2);
+            if (p_devmode != 0) {
+                uint8_t dm[0xDC]{};
+                const uint16_t dm_size = 0xDCu;
+                const uint32_t dm_fields = 0x005C0000u; // DM_BITSPERPEL|PELSWIDTH|PELSHEIGHT|DISPLAYFREQUENCY
+                const uint32_t dm_bpp = 32u;
+                const uint32_t dm_w = 1440u;
+                const uint32_t dm_h = 2560u;
+                const uint32_t dm_hz = 60u;
+                std::memcpy(dm + 0x44u, &dm_size, sizeof(dm_size));
+                std::memcpy(dm + 0x48u, &dm_fields, sizeof(dm_fields));
+                std::memcpy(dm + 0xA8u, &dm_bpp, sizeof(dm_bpp));
+                std::memcpy(dm + 0xACu, &dm_w, sizeof(dm_w));
+                std::memcpy(dm + 0xB0u, &dm_h, sizeof(dm_h));
+                std::memcpy(dm + 0xB8u, &dm_hz, sizeof(dm_hz));
+                arena.Write(p_devmode, dm, sizeof(dm));
+            }
+            out_status = STATUS_SUCCESS;
             return true;
         }
         case kSsnNtGdiGetCurrentDpiInfo: {

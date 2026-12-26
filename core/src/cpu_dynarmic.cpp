@@ -313,7 +313,14 @@ public:
             return;
         }
         std::ostringstream oss;
-        oss << "Dynarmic ExceptionRaised(" << static_cast<int>(ex) << ") at PC=0x" << std::hex << pc;
+        oss << "Dynarmic ExceptionRaised(" << static_cast<int>(ex)
+            << ") at PC=0x" << std::hex << pc
+            << " LR=0x" << jit_->Regs()[14]
+            << " SP=0x" << jit_->Regs()[13]
+            << " R0=0x" << jit_->Regs()[0]
+            << " R1=0x" << jit_->Regs()[1]
+            << " R2=0x" << jit_->Regs()[2]
+            << " R3=0x" << jit_->Regs()[3];
         last_error_ = oss.str();
         jit_->HaltExecution();
     }

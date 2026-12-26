@@ -165,6 +165,7 @@ public:
     void SetImageSubsystem(uint32_t subsystem);
     void SetConsoleHandle(GuestAddr handle);
     void SetProcessCommandLine(const std::string& image_path, const std::string& cmd_line);
+    uint32_t CreateSyntheticEvent(bool manual_reset, bool initial_state);
 
     void RegisterSyscall(const std::string& name, NtSyscallHandler handler);
     void SetStdoutCallback(std::function<void(const std::string&)> cb) { stdout_cb_ = std::move(cb); }
