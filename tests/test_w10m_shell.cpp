@@ -192,9 +192,9 @@ int main() {
               << "  Terminated      : " << (kernel.DidTerminate() ? "yes" : "no")
               << " (exit_code=0x" << std::hex << kernel.ExitCode() << std::dec << ")\n"
               << "  Final PC        : 0x" << std::hex << ctx.Pc()
-              << " (" << loader.SymbolizeAddress(ctx.Pc()) << ")\n"
+              << " (" << kernel.SymbolizeAddress(ctx.Pc()) << ")\n"
               << "  Final LR        : 0x" << ctx.Lr()
-              << " (" << loader.SymbolizeAddress(ctx.Lr()) << ")\n"
+              << " (" << kernel.SymbolizeAddress(ctx.Lr()) << ")\n"
               << "  CPU LastError   : " << (kernel.Cpu()->LastError().empty() ? "<none>" : kernel.Cpu()->LastError()) << "\n"
               << "  Threads created : " << std::dec << diag.threads_created << "\n"
               << "  Total syscalls  : " << diag.total_syscalls << "\n"

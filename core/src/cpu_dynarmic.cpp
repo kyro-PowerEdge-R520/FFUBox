@@ -2,6 +2,7 @@
 #include "ffubox/logger.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -59,26 +60,41 @@ public:
 
     explicit DynarmicCp15(CpuContext& ctx) : ctx_(ctx) {}
 
-    std::optional<Callback> CompileInternalOperation(bool, unsigned, CoprocReg, CoprocReg, CoprocReg, unsigned) override {
-        return std::nullopt;
+    std::optional<Callback> CompileInternalOperation(bool two, unsigned opc1, CoprocReg crd, CoprocReg crn, CoprocReg crm, unsigned opc2) override {
+        LogOnce("CDP", two, opc1, crn, crm, opc2, static_cast<unsigned>(crd));
+        return Callback{&NoopCallback, std::nullopt};
     }
     CallbackOrAccessOneWord CompileSendOneWord(bool two, unsigned opc1, CoprocReg crn, CoprocReg crm, unsigned opc2) override {
         if (!two && opc1 == 0 && crn == CoprocReg::C13 && crm == CoprocReg::C0 && opc2 == 2) {
             return &ctx_.tpidrurw;
         }
-        return std::monostate{};
+        // Treat barriers (c7,c5,4 ISB; c7,c10,4 DSB; c7,c10,5 DMB) and other user MCR p15 as safe no-op writes
+        if (!(!two && opc1 == 0 && crn == CoprocReg::C7)) {
+            LogOnce("MCR", two, opc1, crn, crm, opc2);
+        }
+        return &scratch_cp15_;
     }
-    CallbackOrAccessTwoWords CompileSendTwoWords(bool, unsigned, CoprocReg) override {
-        return std::monostate{};
+    CallbackOrAccessTwoWords CompileSendTwoWords(bool two, unsigned opc, CoprocReg crm) override {
+        LogOnce("MCRR", two, opc, CoprocReg::C0, crm, 0);
+        return Callback{&NoopCallback, std::nullopt};
     }
     CallbackOrAccessOneWord CompileGetOneWord(bool two, unsigned opc1, CoprocReg crn, CoprocReg crm, unsigned opc2) override {
         if (!two && opc1 == 0 && crn == CoprocReg::C13 && crm == CoprocReg::C0 && opc2 == 2) {
             return &ctx_.tpidrurw;
         }
-        return std::monostate{};
+        if (!two && opc1 == 0 && crn == CoprocReg::C9 && crm == CoprocReg::C13 && opc2 == 0) {
+            // PMCCNTR (cycle counter)
+            return Callback{&CounterCallback32, std::nullopt};
+        }
+        if (!(!two && opc1 == 0 && crn == CoprocReg::C13 && crm == CoprocReg::C0 && opc2 == 3)) {
+            LogOnce("MRC", two, opc1, crn, crm, opc2);
+        }
+        return Callback{&ZeroCallback, std::nullopt};
     }
-    CallbackOrAccessTwoWords CompileGetTwoWords(bool, unsigned, CoprocReg) override {
-        return std::monostate{};
+    CallbackOrAccessTwoWords CompileGetTwoWords(bool two, unsigned opc, CoprocReg crm) override {
+        LogOnce("MRRC", two, opc, CoprocReg::C0, crm, 0);
+        // Generic timer / CNTPCT / CNTVCT (c14) or fallback monotonic 64-bit counter
+        return Callback{&CounterCallback64, std::nullopt};
     }
     std::optional<Callback> CompileLoadWords(bool, bool, CoprocReg, std::optional<uint8_t>) override {
         return std::nullopt;
@@ -88,7 +104,32 @@ public:
     }
 
 private:
+    static std::uint64_t NoopCallback(void*, std::uint32_t, std::uint32_t) { return 0; }
+    static std::uint64_t ZeroCallback(void*, std::uint32_t, std::uint32_t) { return 0; }
+    static std::uint64_t CounterCallback32(void*, std::uint32_t, std::uint32_t) {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        return static_cast<std::uint32_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+    }
+    static std::uint64_t CounterCallback64(void*, std::uint32_t, std::uint32_t) {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        // ~10 MHz generic timer ticks
+        return static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now).count() / 100);
+    }
+    static void LogOnce(const char* op, bool two, unsigned opc1, CoprocReg crn, CoprocReg crm, unsigned opc2, unsigned crd = 0) {
+        std::ostringstream oss;
+        oss << "CP15 " << op << (two ? "2" : "")
+            << " opc1=" << opc1
+            << " CRn=c" << static_cast<unsigned>(crn)
+            << " CRm=c" << static_cast<unsigned>(crm)
+            << " opc2=" << opc2;
+        if (crd != 0) oss << " CRd=c" << crd;
+        Logger::Instance().Log(LogTag::CPU_JIT, oss.str());
+    }
+
     CpuContext& ctx_;
+    uint32_t scratch_cp15_ = 0;
 };
 
 class DynarmicCpuBackend final : public CpuBackend, public Dynarmic::A32::UserCallbacks {

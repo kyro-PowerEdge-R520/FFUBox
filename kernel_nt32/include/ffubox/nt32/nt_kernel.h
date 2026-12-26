@@ -4,6 +4,7 @@
 #include "ffubox/guest_arena.h"
 #include "ffubox/nt32/pe_loader.h"
 #include "ffubox/nt32/ssn_extractor.h"
+#include "ffubox/nt32/win32k.h"
 #include "ffubox/thunk_registry.h"
 #include "ffubox/types.h"
 
@@ -186,6 +187,7 @@ public:
     GuestAddr TebAddress() const { return kTebBase; }
     GuestAddr PebAddress() const { return kPebBase; }
     GuestAddr KuserAddress() const { return kKuserSharedDataBase; }
+    std::string SymbolizeAddress(GuestAddr addr) const;
 
     SyscallDiagnosticSummary GetDiagnostics() const;
     void ResetDiagnostics();
@@ -266,8 +268,10 @@ private:
     struct MappedImageRange {
         GuestAddr base = 0;
         uint32_t size = 0;
+        std::string name;
     };
     std::vector<MappedImageRange> mapped_images_;
+    Win32kSubsystem win32k_;
 
     std::vector<SyscallTraceEntry> unimpl_nt_list_;
     std::unordered_map<uint32_t, size_t> unimpl_nt_index_;

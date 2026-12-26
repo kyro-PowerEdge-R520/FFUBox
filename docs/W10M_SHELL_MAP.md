@@ -11,6 +11,18 @@ Verified directly against `profiles/rm1085_10586/rootfs/` and the `SOFTWARE` reg
   - `minshell.exe`
   - `win32u.dll` — Windows 10 Mobile `10586` (TH2) predates the `win32u.dll` split introduced in RS1 (`14393`). `win32k` `SVC #1` stubs live directly inside `MinUser.dll`, `GDI32.dll`, and `dcomp.dll`.
 
+### Why `minshell.exe` & `Windows/SystemApps/` Were Not Extracted
+- The full retail Lumia 950 XL firmware is still on disk at:
+  `test_roms/RM1085_1078.0053.10586.13169.12742.034EE8_retail_prod_signed.ffu`
+- In `tools/ffubox-prep/src/main.cpp`, `MinimalMainOsFilter` / `MinimalWithExesFilter` (active under `--minimal --extract-exes`) intentionally restrict extraction to top-level `Windows/System32/*.{dll,exe,nls}` and `Windows/System32/config/*`, skipping `Windows/SystemApps/` and subdirectories.
+- To extract the full shell/StartUI payload, re-run without `--minimal`:
+  ```bash
+  ./build-dynarmic/tools/ffubox-prep/ffubox-prep unpack \
+    test_roms/RM1085_1078.0053.10586.13169.12742.034EE8_retail_prod_signed.ffu \
+    profiles/rm1085_10586
+  ```
+  (or add a dedicated `--shell` filter in `tools/ffubox-prep/src/main.cpp` targeting `Windows/System32/` + `Windows/SystemApps/`).
+
 ## 2. Winlogon Activation Flow
 
 From `SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon`:

@@ -171,6 +171,23 @@ CpuBackend* Nt32Kernel::CurrentCpu() const {
     return cpu_.get();
 }
 
+std::string Nt32Kernel::SymbolizeAddress(GuestAddr addr) const {
+    const std::string from_loader = loader_.SymbolizeAddress(addr);
+    if (!from_loader.empty() && from_loader.rfind("0x", 0) != 0) {
+        return from_loader;
+    }
+    const GuestAddr clean = addr & ~1u;
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    for (const auto& img : mapped_images_) {
+        if (clean >= img.base && clean < img.base + img.size) {
+            std::ostringstream oss;
+            oss << img.name << "+0x" << std::hex << (clean - img.base);
+            return oss.str();
+        }
+    }
+    return from_loader;
+}
+
 std::string Nt32Kernel::LastUnimplLine() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
     return last_unimpl_line_;
@@ -565,7 +582,8 @@ bool Nt32Kernel::Initialize(const std::string& profile_name,
     auto write_shared_ustr = [&](size_t off, size_t str_off, const char* s) {
         const uint16_t len = static_cast<uint16_t>(std::strlen(s) * 2);
         const uint16_t max_len = static_cast<uint16_t>(len + 2);
-        const uint32_t ptr = kSharedSectionBase + static_cast<uint32_t>(str_off);
+        // Stored as offset relative to kSharedSectionBase (ReadOnlySharedMemoryBase)
+        const uint32_t ptr = static_cast<uint32_t>(str_off);
         arena_.WriteDirect(kSharedSectionBase + off + 0, &len, 2);
         arena_.WriteDirect(kSharedSectionBase + off + 2, &max_len, 2);
         arena_.WriteDirect(kSharedSectionBase + off + 4, &ptr, 4);
@@ -1591,7 +1609,7 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
 
         std::ostringstream oss;
         oss << "NtCreateThreadEx(tid=" << new_tid << ", start=0x" << std::hex << start_routine
-            << " (" << loader_.SymbolizeAddress(start_routine) << ")"
+            << " (" << SymbolizeAddress(start_routine) << ")"
             << ", arg=0x" << argument << ", flags=0x" << create_flags
             << ", teb=0x" << teb_va << ") -> handle=0x" << h;
         Logger::Instance().Log(LogTag::SYSCALL, oss.str());
@@ -2253,8 +2271,13 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
                 }
             }
             {
+                std::string img_name = sec->path_or_key;
+                const auto slash = img_name.find_last_of("/\\");
+                if (slash != std::string::npos) {
+                    img_name = img_name.substr(slash + 1);
+                }
                 std::lock_guard<std::mutex> lock(state_mutex_);
-                mapped_images_.push_back(MappedImageRange{target_base, nt.OptionalHeader.SizeOfImage});
+                mapped_images_.push_back(MappedImageRange{target_base, nt.OptionalHeader.SizeOfImage, std::move(img_name)});
             }
             arena.WriteValue(base_ptr_addr, target_base);
             if (view_size_ptr) arena.WriteValue(view_size_ptr, nt.OptionalHeader.SizeOfImage);
@@ -2315,7 +2338,8 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             auto write_ustr = [&](size_t off, size_t str_off, const char* s) {
                 const uint16_t len = static_cast<uint16_t>(std::strlen(s) * 2);
                 const uint16_t max_len = static_cast<uint16_t>(len + 2);
-                const uint32_t ptr = kSharedSectionBase + static_cast<uint32_t>(str_off);
+                // Stored as offset relative to kSharedSectionBase
+                const uint32_t ptr = static_cast<uint32_t>(str_off);
                 std::memcpy(sec.file_bytes.data() + off + 0, &len, 2);
                 std::memcpy(sec.file_bytes.data() + off + 2, &max_len, 2);
                 std::memcpy(sec.file_bytes.data() + off + 4, &ptr, 4);
@@ -2557,15 +2581,17 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         const uint32_t h = AllocHandle(std::move(obj));
         arena.WriteValue(out_handle_ptr, h);
 
-        // If ClientView (PORT_VIEW) was supplied, populate ViewBase/ViewRemoteBase at kSharedSectionBase
+        // If ClientView (PORT_VIEW) was supplied, give it a dedicated 64KB CSR heap page
+        // (do NOT alias kSharedSectionBase, or RtlCreateHeap will clobber BASE_STATIC_SERVER_DATA).
         if (client_view_ptr != 0) {
+            constexpr GuestAddr kCsrClientViewBase = 0x7FC90000u;
             uint32_t view_size = 0x10000u;
             arena.ReadValue(client_view_ptr + 12, view_size);
             if (view_size == 0) view_size = 0x10000u;
             const uint32_t align_sz = (view_size + kGuestPageMask) & ~kGuestPageMask;
-            arena.ReserveAndCommit(kSharedSectionBase, align_sz, kPageRead | kPageWrite);
-            arena.WriteValue(client_view_ptr + 16, kSharedSectionBase);
-            arena.WriteValue(client_view_ptr + 20, kSharedSectionBase);
+            arena.ReserveAndCommit(kCsrClientViewBase, align_sz, kPageRead | kPageWrite);
+            arena.WriteValue(client_view_ptr + 16, kCsrClientViewBase);
+            arena.WriteValue(client_view_ptr + 20, kCsrClientViewBase);
         }
         if (server_view_ptr != 0) {
             arena.WriteValue(server_view_ptr + 4, 0x10000u);
@@ -2749,6 +2775,26 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             "STUB NtDeleteFile(\"" + path + "\") -> STATUS_OBJECT_NAME_NOT_FOUND");
         return STATUS_OBJECT_NAME_NOT_FOUND;
     });
+
+    RegisterSyscall("NtQueryWnfStateNameInformation", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        // NTSTATUS NtQueryWnfStateNameInformation(
+        //   PCUWNF_STATE_NAME StateName, WNF_STATE_NAME_INFORMATION NameInfoClass,
+        //   PVOID ExplicitScope, PVOID InfoBuffer, ULONG InfoBufferSize)
+        const uint32_t info_class = ReadSyscallArg(ctx, 1);
+        const GuestAddr buf_ptr = ReadSyscallArg(ctx, 3);
+        const uint32_t buf_size = ReadSyscallArg(ctx, 4);
+        if (buf_ptr != 0 && buf_size > 0) {
+            std::vector<uint8_t> zeros(std::min<uint32_t>(buf_size, 256u), 0);
+            arena.Write(buf_ptr, zeros.data(), static_cast<uint32_t>(zeros.size()));
+        }
+        if (trace_syscalls_) {
+            std::ostringstream oss;
+            oss << "STUB NtQueryWnfStateNameInformation(class=" << info_class
+                << ", size=" << buf_size << ") -> STATUS_SUCCESS";
+            Logger::Instance().Log(LogTag::SYSCALL, oss.str());
+        }
+        return STATUS_SUCCESS;
+    });
 }
 
 void Nt32Kernel::HandleSvc(CpuContext& ctx, uint32_t svc_imm) {
@@ -2794,7 +2840,7 @@ void Nt32Kernel::HandleSvc(CpuContext& ctx, uint32_t svc_imm) {
             if (trace_syscalls_) {
                 std::ostringstream oss;
                 oss << "  -> NtContinue restored PC=0x" << std::hex << ctx.r[15]
-                    << " (" << loader_.SymbolizeAddress(ctx.r[15]) << ")"
+                    << " (" << SymbolizeAddress(ctx.r[15]) << ")"
                     << " SP=0x" << ctx.r[13] << " R0=0x" << ctx.r[0];
                 Logger::Instance().Log(LogTag::SYSCALL, oss.str());
             }
@@ -2813,8 +2859,40 @@ void Nt32Kernel::HandleSvc(CpuContext& ctx, uint32_t svc_imm) {
             return;
         }
 
-        const std::string caller = loader_.SymbolizeAddress(ctx.Lr());
-        const bool is_win32k = (ssn >= 0x1000u);
+        if (ssn >= 0x1000u) {
+            const std::string caller = SymbolizeAddress(ctx.Lr());
+            NtStatus w32_status = STATUS_NOT_IMPLEMENTED;
+            std::string w32_name;
+            const bool handled = win32k_.DispatchSyscall(ssn, ctx, arena_, w32_status, w32_name);
+            const std::string display_name = !w32_name.empty() ? w32_name : resolved;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                auto wit = win32k_index_.find(ssn);
+                if (wit == win32k_index_.end()) {
+                    win32k_index_[ssn] = win32k_list_.size();
+                    win32k_list_.push_back(SyscallTraceEntry{ssn, display_name, caller, ctx.Pc(), 1, true});
+                } else {
+                    win32k_list_[wit->second].count += 1;
+                }
+            }
+            ctx.r[0] = w32_status;
+            if (!handled) {
+                Logger::Instance().LogUnimplementedSyscall(
+                    profile_name_, pid_, cur_tid, ssn, display_name,
+                    ctx.Pc(), caller,
+                    ctx.r[0], ctx.r[1], ctx.r[2], ctx.r[3]);
+                hit_unimpl_.store(true, std::memory_order_release);
+                if (stop_on_unimpl_) {
+                    if (auto* cur_cpu = CurrentCpu()) {
+                        cur_cpu->RequestStop();
+                    }
+                }
+            }
+            return;
+        }
+
+        const std::string caller = SymbolizeAddress(ctx.Lr());
+        const bool is_win32k = false;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             if (is_win32k) {
