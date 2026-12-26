@@ -2590,6 +2590,59 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         return STATUS_NOT_IMPLEMENTED;
     });
 
+    RegisterSyscall("NtEnumerateKey", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const uint32_t key_handle = ReadSyscallArg(ctx, 0);
+        const uint32_t index = ReadSyscallArg(ctx, 1);
+        const uint32_t info_class = ReadSyscallArg(ctx, 2);
+        const GuestAddr info_buf = ReadSyscallArg(ctx, 3);
+        const uint32_t info_len = ReadSyscallArg(ctx, 4);
+        const GuestAddr res_len_ptr = ReadSyscallArg(ctx, 5);
+        auto obj = LookupHandle(key_handle);
+        if (!obj || obj->kind != KernelHandleObject::Kind::RegistryKey) {
+            return STATUS_INVALID_HANDLE;
+        }
+        std::vector<std::string> subkeys;
+        if (!reg_reader_ || !reg_reader_->EnumSubkeys(obj->hive_name, obj->path_or_key, subkeys) ||
+            index >= subkeys.size()) {
+            return 0x8000001Au; // STATUS_NO_MORE_ENTRIES
+        }
+        const std::string& name = subkeys[index];
+        const uint32_t name_bytes = static_cast<uint32_t>(name.size() * 2u);
+        if (info_class == 0) { // KeyBasicInformation: LastWriteTime(8), TitleIndex(4), NameLength(4), Name[]
+            const uint32_t needed = 16u + name_bytes;
+            if (res_len_ptr != 0) arena.WriteValue(res_len_ptr, needed);
+            if (info_buf == 0 || info_len < 16u) return STATUS_BUFFER_TOO_SMALL;
+            std::vector<uint8_t> out(std::min(info_len, needed), 0);
+            std::memcpy(out.data() + 12, &name_bytes, 4);
+            for (size_t i = 0; i < name.size() && 16u + i * 2u + 1u < out.size(); ++i) {
+                out[16u + i * 2u] = static_cast<uint8_t>(name[i]);
+            }
+            arena.WriteDirect(info_buf, out.data(), out.size());
+            return info_len < needed ? 0x80000005u : STATUS_SUCCESS;
+        }
+        if (info_class == 3) { // KeyNameInformation: NameLength(4), Name[]
+            const uint32_t needed = 4u + name_bytes;
+            if (res_len_ptr != 0) arena.WriteValue(res_len_ptr, needed);
+            if (info_buf == 0 || info_len < 4u) return STATUS_BUFFER_TOO_SMALL;
+            std::vector<uint8_t> out(std::min(info_len, needed), 0);
+            std::memcpy(out.data(), &name_bytes, 4);
+            for (size_t i = 0; i < name.size() && 4u + i * 2u + 1u < out.size(); ++i) {
+                out[4u + i * 2u] = static_cast<uint8_t>(name[i]);
+            }
+            arena.WriteDirect(info_buf, out.data(), out.size());
+            return info_len < needed ? 0x80000005u : STATUS_SUCCESS;
+        }
+        return 0x8000001Au;
+    });
+
+    RegisterSyscall("NtQueryDefaultLocale", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const GuestAddr out_lcid_ptr = ReadSyscallArg(ctx, 1);
+        if (out_lcid_ptr != 0) {
+            arena.WriteValue<uint32_t>(out_lcid_ptr, 0x0409u); // en-US
+        }
+        return STATUS_SUCCESS;
+    });
+
     // --- Object Manager & Sections ---
     RegisterSyscall("NtCreateSection", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
         const GuestAddr out_handle_ptr = ReadSyscallArg(ctx, 0);

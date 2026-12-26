@@ -501,3 +501,29 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 - **`CoreUiHle Stats`**: `ICoreUI instances=2`, `Handlers reg=8`, `Msgs enqueued=221`, `Msgs dispatched=221`, `vtable[28] enters=950`, `dwmmobile=0`.
 
 **Ready for Phase 5D**: Attach the Android `ANativeWindow` / Vulkan swapchain via `D3D11Hle::SetPresentCallback(...)` and resolve the `StartMenu.dll` / WIC / broker activation seam so `UIXn` populates visible renderables (`r5+0x4c > 0`) and drives `CreateVertexShader`/`CreatePixelShader`/`Draw*`/`Present()`.
+
+---
+
+## 15. Phase 5C.2: `RegfHive` `ri` Verification & `UIXMobile` Session Activation Seam
+
+### 1. `regf_reader.cpp` `ri` Indirect Subkey List Audit & WIC CLSID Findings
+- Verified [regf_reader.cpp](file:///Users/kyro/Downloads/FFUBox/tools/ffubox-prep/src/regf_reader.cpp) (`CollectSubkeysFromList`, lines 175–206) **already implements** recursive `ri` indirect subkey lists alongside `lf`, `lh`, and `li` (up to depth 8), used by both `FindSubkey()` and `EnumSubkeys()`.
+- Against the real W10M 10586 `SOFTWARE` hive:
+  - `Classes` resolves all 963 subkeys through a 2-entry `ri` list; `Classes\CLSID` resolves all 2,295 subkeys through a 5-entry `ri` list.
+  - `{7ED96837-96F0-4812-B211-F13C24117ED3}` (`CATID_WICBitmapDecoders`) is **not** a top-level CLSID key with an `\Instance` subkey in `SOFTWARE` — it is registered at `SOFTWARE\Classes\CLSID\{FAE3D380-FEA4-4623-8C75-C6B61110B681}\Instance\{7ED96837-96F0-4812-B211-F13C24117ED3}` (`CATID_WICCategories`). Thus `NtOpenKeyEx(\REGISTRY\MACHINE\SOFTWARE\CLASSES\CLSID\{7ED96837-...}\Instance)` returning `STATUS_OBJECT_NAME_NOT_FOUND` (`0xC0000034`) is expected hive behavior (WIC probes for 3rd-party decoders; built-in codecs are internal to `WindowsCodecs.dll`).
+- Added `IRegistryReader::EnumSubkeys(...)` in [nt_kernel.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/nt_kernel.h) / [test_w10m_shell.cpp](file:///Users/kyro/Downloads/FFUBox/tests/test_w10m_shell.cpp), plus `NtEnumerateKey` (`KeyBasicInformation` / `KeyNameInformation`) and `NtQueryDefaultLocale` (`0x0409` `en-US`) in [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp).
+
+### 2. `StartMenu.dll` / `UIXMobile.dll` Activation Pipeline Unblocked to `Session::Init`
+- Disassembly of `StartHost.exe!WinMain` (`0x1001390..0x1001428`) and `UIXMobile.dll!RunApplication` (`0x1001fd48..0x10020060`) traced the exact startup chain:
+  1. `StartHost.exe` calls `LoadLibraryExW(L"StartMenu.dll")` -> `StartMenuInitialize()`, then `UIXMobile.dll!RunApplication` with URI `L"res://StartMenu!Main.uix#Frame"` and title `L"Home"` (stored at `UIXMobile.dll+0x3d820` via `0x10020340`).
+  2. `UIXMobile.dll+0x1e3aa` calls `CoreUIClientCreate::vtable[9](this, cb_obj=0x10e027c, &out_conn)` to register the `PageManager` callback (`vtable 0x10001e7c`), whose `vtable[4]` is `UIXMobile.dll+0x1e5c5` (`OnSessionCreated(cb, ICoreUISession*, flags)`).
+  3. Only `UIXMobile.dll+0x183e4` reads `0x1003d820` (`L"res://StartMenu!Main.uix#Frame"`), and it is reached through the `0xf8`-byte `Session` object created by `UIXMobile.dll+0x1e5c5 -> 0x1001e48c -> 0x1001895c -> 0x100186dc` (`Session::Init`).
+- **Fix landed in [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)**:
+  - Added `CoreUISession` COM object support (64 vtable slots, `QI`/`AddRef`/`Release`).
+  - Updated `CoreUIClientCreate::vtable[9]` to enqueue `cb_obj->vtable[4](cb_obj, CoreUISession, 0)` onto `tid=104`'s `ICoreUI` loop.
+- **Verified new progression**:
+  - `UIXMobile.dll+0x1e5c4` now fires cleanly on `tid=104`, enters `Session::Init` (`UIXMobile.dll+0x18706..0x187dc`), activates **`AppChromeAPI.dll`** for the first time (`CoreUIFactoryCreate` + `CoreUIConnection` at `AppChromeAPI.dll+0x6d94..0x894e`), and reaches `CoreUIClientCreate::vtable[11](this=0x7fb27c00, session=0x7fb28400, flags=0, session_cb=0x11065f8)` at `UIXMobile.dll+0x187dc`.
+
+### 3. Exact Remaining Blocker Before First `Present()`
+- `Present` is still `0` (`m_cVisibleRenderables == 0` at `UIXRender.dll+0x3f7ca`) because `CoreUIClientCreate::vtable[11]` (`UIXMobile.dll+0x187dc`) currently returns `S_OK` without firing the navigation/activation callback on `session_cb` (`a3 = 0x11065f8`, `Session+0x20`, `UIXMobile.dll` vtable `0x10002388`).
+- Firing that single `session_cb` navigation callback is the exact seam that enters `UIXMobile.dll+0x18320..0x18490`, reads `L"res://StartMenu!Main.uix#Frame"` from `0x1003d820`, instantiates the `StartMenu.dll` visual tree, and drives `UIXRender.dll` past `m_cVisibleRenderables > 0` into `CreateVertexShader`/`CreatePixelShader`/`Draw*`/`Present()`.

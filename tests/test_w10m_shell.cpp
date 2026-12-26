@@ -68,6 +68,14 @@ public:
         return false;
     }
 
+    bool EnumSubkeys(const std::string& hive,
+                     const std::string& subkey,
+                     std::vector<std::string>& out_subkeys) const override {
+        auto it = hives_.find(hive);
+        if (it == hives_.end()) return false;
+        return it->second.EnumSubkeys(subkey, out_subkeys);
+    }
+
 private:
     std::unordered_map<std::string, RegfHive> hives_;
 };

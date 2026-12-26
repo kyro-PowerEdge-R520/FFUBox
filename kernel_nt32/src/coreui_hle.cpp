@@ -370,7 +370,8 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
     if (slot == 0) {
         if (std::strcmp(tag, "CoreUIConnection") == 0 ||
             std::strcmp(tag, "CoreUIClientWindow") == 0 ||
-            std::strcmp(tag, "CoreUIHelper") == 0) {
+            std::strcmp(tag, "CoreUIHelper") == 0 ||
+            std::strcmp(tag, "CoreUISession") == 0) {
             if (a2 != 0) tc.Arena().WriteValue(a2, this_va);
             tc.SetReturnU32(S_OK);
             return;
@@ -880,12 +881,40 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
     }
 
     if (std::strcmp(tag, "CoreUIClientCreate") == 0 && slot == 9) {
-        // CoreUIClientCreate::vtable[9](this, a1, &out_obj) (UIXMobile.dll+0x1e3a8)
+        // CoreUIClientCreate::vtable[9](this, a1=cb_obj, &out_obj) (UIXMobile.dll+0x1e3aa)
         const GuestAddr fake = MakeFakeComObject("CoreUIConnection", 64);
         if (a2 != 0) tc.Arena().WriteValue(a2, fake);
+        GuestAddr owner_coreui = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = coreui_by_thread_.find(CurrentCallerKey());
+            if (it != coreui_by_thread_.end()) {
+                owner_coreui = it->second;
+            }
+        }
+        GuestAddr cb_vtbl = 0;
+        GuestAddr cb_fn4 = 0;
+        if (a1 != 0 && tc.Arena().ReadValue(a1, cb_vtbl) && cb_vtbl != 0) {
+            tc.Arena().ReadValue(cb_vtbl + 16u, cb_fn4);
+        }
+        GuestAddr fake_session = 0;
+        if (owner_coreui != 0 && cb_fn4 != 0) {
+            fake_session = MakeFakeComObject("CoreUISession", 64);
+            QueuedTask task;
+            task.target_coreui = owner_coreui;
+            task.target_handler_id = 0;
+            task.callback_fn = cb_fn4 & ~1u;
+            task.callback_ctx = a1;
+            task.buf_va = fake_session;
+            task.msg_size = 0;
+            EnqueueTask(task);
+        }
         std::ostringstream oss;
         oss << "[HLE-COM]   -> CoreUIClientCreate::vtable[9] created fake=0x"
-            << std::hex << fake << " -> *0x" << a2 << " (S_OK)";
+            << std::hex << fake << " -> *0x" << a2
+            << " session=0x" << fake_session
+            << " cb_fn4=" << kernel_->SymbolizeAddress(cb_fn4)
+            << " owner=0x" << owner_coreui << " (S_OK)";
         Logger::Instance().Log(LogTag::THUNK, oss.str());
         std::fprintf(stderr, "  %s\n", oss.str().c_str());
         tc.SetReturnU32(S_OK);
