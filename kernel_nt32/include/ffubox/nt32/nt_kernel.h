@@ -189,8 +189,15 @@ public:
     GuestAddr KuserAddress() const { return kKuserSharedDataBase; }
     std::string SymbolizeAddress(GuestAddr addr) const;
 
+    struct MappedImageInfo {
+        GuestAddr base = 0;
+        uint32_t size = 0;
+        std::string name;
+    };
+
     SyscallDiagnosticSummary GetDiagnostics() const;
     void ResetDiagnostics();
+    std::vector<MappedImageInfo> MappedImages() const;
 
     uint32_t ReadSyscallArg(const CpuContext& ctx, uint32_t index) const;
     std::string ReadUnicodeString(GuestAddr ustr_va) const;
@@ -265,12 +272,7 @@ private:
     std::unordered_map<std::string, bool> overlay_reg_keys_;
     std::unordered_map<std::string, OverlayRegValue> overlay_reg_values_;
 
-    struct MappedImageRange {
-        GuestAddr base = 0;
-        uint32_t size = 0;
-        std::string name;
-    };
-    std::vector<MappedImageRange> mapped_images_;
+    std::vector<MappedImageInfo> mapped_images_;
     Win32kSubsystem win32k_;
 
     std::vector<SyscallTraceEntry> unimpl_nt_list_;

@@ -11,8 +11,15 @@ namespace ffubox::nt32 {
 namespace {
 
 constexpr uint32_t kSharedInfoRegionSize = 0x10000u; // 64KB
+constexpr uint32_t kGdiSharedTableVa     = 0x7FA00000u;
+constexpr uint32_t kGdiSharedTableSize   = 0x110000u; // +0x100000 = DEVCAPS, +0x101000 = DC_ATTRs
+constexpr uint32_t kPebGdiSharedTableOff = 0x94u;
+constexpr uint32_t kDefaultPid           = 100u;
 
 // Known W10M 10586 ARMNT win32k SSNs discovered dynamically via MinUser/GDI32/dcomp probes
+constexpr uint32_t kSsnNtGdiDeleteObjectApp          = 0x1005u;
+constexpr uint32_t kSsnNtGdiOpenDCW                  = 0x1011u;
+constexpr uint32_t kSsnNtGdiGetDeviceCaps            = 0x10FDu;
 constexpr uint32_t kSsnNtGdiInit                     = 0x1102u;
 constexpr uint32_t kSsnNtUserInitialize              = 0x1108u;
 constexpr uint32_t kSsnNtUserSetProcessDpiAwareness  = 0x114Fu;
@@ -59,6 +66,16 @@ bool Win32kSubsystem::EnsureSharedInfoMapped(GuestArena& arena) {
     arena.WriteDirect(server_info_va_, &srv_flags, sizeof(srv_flags));
 
     shared_info_ready_ = true;
+
+    // Also map GDI shared handle table + DEVCAPS for gdi32!ModerncoreGdiInit / GetDeviceCaps
+    if (arena.ReserveAndCommit(kGdiSharedTableVa, kGdiSharedTableSize, kPageRead | kPageWrite) == STATUS_SUCCESS) {
+        std::vector<uint8_t> gdi_zeros(kGdiSharedTableSize, 0);
+        arena.WriteDirect(kGdiSharedTableVa, gdi_zeros.data(), kGdiSharedTableSize);
+        const uint32_t tbl_va = kGdiSharedTableVa;
+        // Write PEB+0x94 = GdiSharedHandleTable (kPebBase = 0x7FFDF000)
+        arena.WriteDirect(0x7FFDF000u + kPebGdiSharedTableOff, &tbl_va, sizeof(tbl_va));
+    }
+
     std::ostringstream oss;
     oss << "Win32k SHAREDINFO mapped at 0x" << std::hex << shared_info_va_
         << " (psi=0x" << server_info_va_ << ", aheList=0x" << handle_entries_va_ << ")";
@@ -75,6 +92,64 @@ bool Win32kSubsystem::DispatchSyscall(uint32_t ssn,
     out_name.clear();
 
     switch (ssn) {
+        case kSsnNtGdiDeleteObjectApp: {
+            out_name = "NtGdiDeleteObjectApp";
+            out_status = 1u;
+            return true;
+        }
+        case kSsnNtGdiGetDeviceCaps: {
+            // RM-1085 (Lumia 950 XL): 1440x2560, 5.7" (~71x126mm), 32bpp
+            out_name = "NtGdiGetDeviceCaps";
+            const uint32_t index = ReadArg(ctx, arena, 1);
+            uint32_t val = 0;
+            switch (index) {
+                case 4:  val = 71; break;   // HORZSIZE (mm)
+                case 6:  val = 126; break;  // VERTSIZE (mm)
+                case 8:  val = 1440; break; // HORZRES
+                case 10: val = 2560; break; // VERTRES
+                case 12: val = 32; break;   // BITSPIXEL
+                case 14: val = 1; break;    // PLANES
+                case 88: val = 96; break;   // LOGPIXELSX
+                case 90: val = 96; break;   // LOGPIXELSY
+                case 117: val = 2560; break;// DESKTOPVERTRES
+                case 118: val = 1440; break;// DESKTOPHORZRES
+                default: val = 0; break;
+            }
+            out_status = val;
+            return true;
+        }
+        case kSsnNtGdiOpenDCW: {
+            out_name = "NtGdiOpenDCW";
+            uint32_t hdc = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                hdc = next_hdc_;
+                next_hdc_ += 4u;
+            }
+            EnsureSharedInfoMapped(arena);
+            const uint32_t idx = hdc & 0xFFFFu;
+            const uint32_t upper = (hdc >> 16) & 0xFFFFu;
+            if (idx < 0x1000u) {
+                const GuestAddr entry_va = kGdiSharedTableVa + idx * 16u;
+                const GuestAddr dc_attr_va = kGdiSharedTableVa + 0x101000u + (idx & 0xFFu) * 0x100u;
+                const uint32_t pid = kDefaultPid;
+                const uint16_t up16 = static_cast<uint16_t>(upper);
+                const uint8_t obj_type_dc = 1u;
+                arena.WriteDirect(entry_va + 0x04u, &pid, sizeof(pid));
+                arena.WriteDirect(entry_va + 0x08u, &up16, sizeof(up16));
+                arena.WriteDirect(entry_va + 0x0Au, &obj_type_dc, sizeof(obj_type_dc));
+                arena.WriteDirect(entry_va + 0x0Cu, &dc_attr_va, sizeof(dc_attr_va));
+                // Set DC_ATTR flag 0x10000 so GetDeviceCaps reads DEVCAPS at +0x100000
+                const uint32_t dc_flags = 0x00010000u;
+                arena.WriteDirect(dc_attr_va + 0x04u, &dc_flags, sizeof(dc_flags));
+            }
+            std::ostringstream oss;
+            oss << "STUB win32k!NtGdiOpenDCW(SSN=0x1011, iType=" << ReadArg(ctx, arena, 3)
+                << ") -> HDC=0x" << std::hex << hdc;
+            Logger::Instance().Log(LogTag::WIN32K, oss.str());
+            out_status = hdc;
+            return true;
+        }
         case kSsnNtGdiInit: {
             out_name = "NtGdiInit";
             Logger::Instance().Log(LogTag::WIN32K, "STUB win32k!NtGdiInit(SSN=0x1102) -> TRUE");

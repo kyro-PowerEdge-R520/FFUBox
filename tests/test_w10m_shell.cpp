@@ -9,7 +9,9 @@
 #include "ffubox/thunk_registry.h"
 #include "ffubox/tier_detect.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -20,6 +22,8 @@
 #include <strings.h>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 using namespace ffubox;
 using namespace ffubox::nt32;
@@ -66,48 +70,66 @@ private:
     std::unordered_map<std::string, RegfHive> hives_;
 };
 
-} // namespace
+std::string ToLowerAscii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
 
-int main() {
-    const std::string profile_dir = "profiles/rm1085_10586";
-    const std::string rootfs_dir  = profile_dir + "/rootfs";
-    const std::string sys32_dir   = rootfs_dir + "/Windows/System32";
-#ifdef __ANDROID__
-    const std::string tmp_dir = "/data/local/tmp/ffubox";
-#else
-    const std::string tmp_dir = "/tmp";
-#endif
-    const std::string overlay_dir = tmp_dir + "/ffubox_overlay_sihost";
-    const std::string log_path    = tmp_dir + "/ffubox_w10m_shell.log";
+bool IsGraphicsOrCompositionName(const std::string& s) {
+    const std::string lc = ToLowerAscii(s);
+    return lc.find("dcomp") != std::string::npos ||
+           lc.find("dxgi") != std::string::npos ||
+           lc.find("d3d11") != std::string::npos ||
+           lc.find("d3dkmt") != std::string::npos ||
+           lc.find("d3dcompiler") != std::string::npos ||
+           lc.find("dwm") != std::string::npos ||
+           lc.find("uixrender") != std::string::npos ||
+           lc.find("minuser") != std::string::npos ||
+           lc.find("gdi32") != std::string::npos;
+}
+
+struct ProbeResult {
+    bool ran = false;
+    bool terminated = false;
+    uint32_t exit_code = 0;
+    bool timed_out = false;
+    uint32_t unimpl_nt_count = 0;
+    uint32_t win32k_count = 0;
+    uint32_t threads_created = 0;
+    uint64_t total_syscalls = 0;
+    size_t loaded_module_count = 0;
+};
+
+ProbeResult RunShellBinaryProbe(const std::string& label,
+                                const std::string& host_exe_path,
+                                const std::string& guest_exe_path,
+                                const std::string& profile_dir,
+                                const std::string& rootfs_dir,
+                                const std::string& sys32_dir,
+                                const std::string& tmp_dir,
+                                ApiSetResolver& apiset,
+                                RegfRegistryAdapter& reg,
+                                bool append_log) {
+    ProbeResult result;
+    const std::string overlay_dir = tmp_dir + "/ffubox_overlay_" + label;
+    const std::string log_path = tmp_dir + "/ffubox_w10m_shell.log";
 
     std::error_code ec;
     std::filesystem::remove_all(overlay_dir, ec);
     std::filesystem::create_directories(overlay_dir, ec);
 
-    Logger::Instance().Configure(log_path, 2048, 8 * 1024 * 1024, false);
-    const auto caps = DetectHostCapabilities();
-    std::cout << "=== FFUBox Phase 4A W10M 10586 Shell Probe (sihost.exe) ===\n"
-              << "Host: " << caps.summary << "\n"
-              << "Log : " << log_path << "\n";
+    Logger::Instance().Configure(log_path, 4096, 16 * 1024 * 1024, append_log);
+    Logger::Instance().Log(LogTag::LOADER, "=== PROBE START: " + label + " (" + guest_exe_path + ") ===");
 
-    ApiSetResolver apiset;
-    std::string err;
-    if (!apiset.LoadFromFile(sys32_dir + "/ApiSetSchema.dll", &err)) {
-        std::cerr << "Failed to load ApiSetSchema.dll: " << err << "\n";
-        return 1;
-    }
-
-    RegfRegistryAdapter reg;
-    if (!reg.Mount("SYSTEM", sys32_dir + "/config/SYSTEM") ||
-        !reg.Mount("SOFTWARE", sys32_dir + "/config/SOFTWARE")) {
-        std::cerr << "Failed to mount SYSTEM/SOFTWARE hives\n";
-        return 1;
-    }
+    std::cout << "\n============================================================\n"
+              << "Probe Target: " << label << " (" << guest_exe_path << ")\n"
+              << "============================================================\n";
 
     GuestArena arena;
     if (!arena.Initialize(kFullGuestArenaSize)) {
         std::cerr << "GuestArena::Initialize failed\n";
-        return 1;
+        return result;
     }
 
     ThunkRegistry thunks;
@@ -117,7 +139,7 @@ int main() {
     loader.SetApiSetResolver(&apiset);
     if (!loader.SetRootfs(rootfs_dir, profile_dir + "/casefold_index.txt")) {
         std::cerr << "PeLoader::SetRootfs failed\n";
-        return 1;
+        return result;
     }
 
     Nt32Kernel kernel(arena, thunks, loader);
@@ -126,18 +148,18 @@ int main() {
     const bool enable_fastmem = true;
     if (!kernel.Initialize("RM-1085_10586", 10, 0, 10586, enable_fastmem)) {
         std::cerr << "Nt32Kernel::Initialize failed\n";
-        return 1;
+        return result;
     }
     kernel.SetApiSetMap(apiset.RawSectionBytes());
     kernel.SetRegistryReader(&reg);
     kernel.SetTraceSyscalls(true);
     kernel.SetStopOnUnimpl(false);
 
-    // Extract primary NT SSN table + merge win32k stubs from MinUser/GDI32/dcomp
+    std::string err;
     SsnTable ntdll_ssn;
     if (!ExtractSsnTableFromFile(sys32_dir + "/ntdll.dll", ntdll_ssn, &err)) {
         std::cerr << "SSN extraction failed for ntdll.dll: " << err << "\n";
-        return 1;
+        return result;
     }
     kernel.SetSsnTable(std::move(ntdll_ssn));
     for (const char* w32_mod : {"MinUser.dll", "GDI32.dll", "dcomp.dll"}) {
@@ -150,20 +172,20 @@ int main() {
     LoadedModule ntdll_mod, kbase_mod, exe_mod;
     if (!loader.LoadImageFromFile(sys32_dir + "/ntdll.dll", ntdll_mod, &err)) {
         std::cerr << "Failed to load ntdll.dll: " << err << "\n";
-        return 1;
+        return result;
     }
     if (!loader.LoadImageFromFile(sys32_dir + "/kernelbase.dll", kbase_mod, &err)) {
         std::cerr << "Failed to load kernelbase.dll: " << err << "\n";
-        return 1;
+        return result;
     }
-    if (!loader.LoadImageFromFile(sys32_dir + "/sihost.exe", exe_mod, &err)) {
-        std::cerr << "Failed to load sihost.exe: " << err << "\n";
-        return 1;
+    if (!loader.LoadImageFromFile(host_exe_path, exe_mod, &err)) {
+        std::cerr << "Failed to load " << host_exe_path << ": " << err << "\n";
+        return result;
     }
 
     kernel.SetImageSubsystem(2); // IMAGE_SUBSYSTEM_WINDOWS_GUI
     kernel.SetConsoleHandle(0);
-    kernel.SetProcessCommandLine("C:\\Windows\\System32\\sihost.exe", "C:\\Windows\\System32\\sihost.exe");
+    kernel.SetProcessCommandLine(guest_exe_path, guest_exe_path);
 
     std::atomic<bool> done{false};
     std::atomic<bool> timed_out{false};
@@ -179,14 +201,35 @@ int main() {
         }
     });
 
-    const bool ok = kernel.ExecuteLdrInitializeThunk(ntdll_mod, exe_mod.base, exe_mod.entry_point, 50000000ULL);
+    const bool ok = kernel.ExecuteLdrInitializeThunk(ntdll_mod, exe_mod.base, exe_mod.entry_point, 100000000ULL);
     done.store(true, std::memory_order_release);
     if (watchdog.joinable()) watchdog.join();
 
     const auto diag = kernel.GetDiagnostics();
     const auto& ctx = kernel.Cpu()->Context();
+    const auto mapped = kernel.MappedImages();
 
-    std::cout << "\n--- Execution Summary ---\n"
+    // Merge pre-loaded and dynamically mapped modules in order without duplicates
+    struct OrderedModule {
+        GuestAddr base;
+        uint32_t size;
+        std::string name;
+        const char* source;
+    };
+    std::vector<OrderedModule> all_mods;
+    std::unordered_set<GuestAddr> seen_bases;
+    for (const auto& m : loader.LoadedModules()) {
+        if (seen_bases.insert(m.base).second) {
+            all_mods.push_back({m.base, m.size, m.name, "preload"});
+        }
+    }
+    for (const auto& m : mapped) {
+        if (seen_bases.insert(m.base).second) {
+            all_mods.push_back({m.base, m.size, m.name, "NtMapViewOfSection"});
+        }
+    }
+
+    std::cout << "\n--- Execution Summary (" << label << ") ---\n"
               << "  Run returned    : " << (ok ? "true" : "false") << "\n"
               << "  Watchdog timeout: " << (timed_out.load() ? "yes (15s)" : "no") << "\n"
               << "  Terminated      : " << (kernel.DidTerminate() ? "yes" : "no")
@@ -198,12 +241,25 @@ int main() {
               << "  CPU LastError   : " << (kernel.Cpu()->LastError().empty() ? "<none>" : kernel.Cpu()->LastError()) << "\n"
               << "  Threads created : " << std::dec << diag.threads_created << "\n"
               << "  Total syscalls  : " << diag.total_syscalls << "\n"
-              << "  Loaded modules  : " << loader.LoadedModules().size() << "\n";
+              << "  Loaded modules  : " << all_mods.size() << "\n";
 
-    std::cout << "\n--- Loaded Modules ---\n";
-    for (const auto& m : loader.LoadedModules()) {
+    std::cout << "\n--- Loaded Modules (ordered) [" << all_mods.size() << "] ---\n";
+    for (const auto& m : all_mods) {
         std::cout << "  0x" << std::hex << std::setw(8) << std::setfill('0') << m.base
-                  << "  " << m.name << " (size=0x" << m.size << ")\n";
+                  << "  " << m.name << " (size=0x" << m.size << ", " << m.source << ")\n";
+    }
+
+    std::cout << "\n--- Graphics / Composition Modules ---\n";
+    size_t gfx_mod_count = 0;
+    for (const auto& m : all_mods) {
+        if (IsGraphicsOrCompositionName(m.name)) {
+            std::cout << "  0x" << std::hex << std::setw(8) << std::setfill('0') << m.base
+                      << "  " << m.name << "\n";
+            ++gfx_mod_count;
+        }
+    }
+    if (gfx_mod_count == 0) {
+        std::cout << "  <none>\n";
     }
 
     std::cout << "\n--- UNIMPL NT Syscalls (SSN < 0x1000, ordered) [" << std::dec
@@ -224,6 +280,30 @@ int main() {
                   << "  first_caller=" << e.first_caller << "\n";
     }
 
+    std::cout << "\n--- Graphics / Composition Calls (dcomp/dxgi/d3d11/D3DKMT) ---\n";
+    size_t gfx_call_count = 0;
+    for (const auto& e : diag.win32k_syscalls) {
+        if (IsGraphicsOrCompositionName(e.name) || IsGraphicsOrCompositionName(e.first_caller)) {
+            std::cout << "  win32k SSN=0x" << std::hex << std::setw(4) << std::setfill('0') << e.ssn
+                      << "  " << (e.name.empty() ? "<unknown>" : e.name)
+                      << "  count=" << std::dec << e.count
+                      << "  first_caller=" << e.first_caller << "\n";
+            ++gfx_call_count;
+        }
+    }
+    for (const auto& e : diag.unimpl_nt_syscalls) {
+        if (IsGraphicsOrCompositionName(e.name) || IsGraphicsOrCompositionName(e.first_caller)) {
+            std::cout << "  NT SSN=0x" << std::hex << std::setw(4) << std::setfill('0') << e.ssn
+                      << "  " << (e.name.empty() ? "<unknown>" : e.name)
+                      << "  count=" << std::dec << e.count
+                      << "  first_caller=" << e.first_caller << "\n";
+            ++gfx_call_count;
+        }
+    }
+    if (gfx_call_count == 0) {
+        std::cout << "  <none>\n";
+    }
+
     std::cout << "\n--- Missing Files / DLLs [" << std::dec << diag.missing_files.size() << "] ---\n";
     for (const auto& p : diag.missing_files) {
         std::cout << "  " << p << "\n";
@@ -231,5 +311,94 @@ int main() {
 
     Logger::Instance().Flush();
     std::filesystem::remove_all(overlay_dir, ec);
+
+    result.ran = true;
+    result.terminated = kernel.DidTerminate();
+    result.exit_code = kernel.ExitCode();
+    result.timed_out = timed_out.load();
+    result.unimpl_nt_count = static_cast<uint32_t>(diag.unimpl_nt_syscalls.size());
+    result.win32k_count = static_cast<uint32_t>(diag.win32k_syscalls.size());
+    result.threads_created = diag.threads_created;
+    result.total_syscalls = diag.total_syscalls;
+    result.loaded_module_count = all_mods.size();
+    return result;
+}
+
+} // namespace
+
+int main() {
+    const std::string profile_dir = "profiles/rm1085_10586";
+    const std::string rootfs_dir  = profile_dir + "/rootfs";
+    const std::string sys32_dir   = rootfs_dir + "/Windows/System32";
+#ifdef __ANDROID__
+    const std::string tmp_dir = "/data/local/tmp/ffubox";
+#else
+    const std::string tmp_dir = "/tmp";
+#endif
+    const std::string log_path = tmp_dir + "/ffubox_w10m_shell.log";
+
+    const auto caps = DetectHostCapabilities();
+    std::cout << "=== FFUBox Phase 4C W10M 10586 Shell & Start Host Probe ===\n"
+              << "Host: " << caps.summary << "\n"
+              << "Log : " << log_path << "\n";
+
+    ApiSetResolver apiset;
+    std::string err;
+    if (!apiset.LoadFromFile(sys32_dir + "/ApiSetSchema.dll", &err)) {
+        std::cerr << "Failed to load ApiSetSchema.dll: " << err << "\n";
+        return 1;
+    }
+
+    RegfRegistryAdapter reg;
+    if (!reg.Mount("SYSTEM", sys32_dir + "/config/SYSTEM") ||
+        !reg.Mount("SOFTWARE", sys32_dir + "/config/SOFTWARE")) {
+        std::cerr << "Failed to mount SYSTEM/SOFTWARE hives\n";
+        return 1;
+    }
+
+    const auto sihost_res = RunShellBinaryProbe(
+        "sihost",
+        sys32_dir + "/sihost.exe",
+        "C:\\Windows\\System32\\sihost.exe",
+        profile_dir, rootfs_dir, sys32_dir, tmp_dir,
+        apiset, reg, /*append_log=*/false);
+
+    if (!sihost_res.ran) {
+        std::cerr << "sihost.exe probe failed to start\n";
+        return 1;
+    }
+
+    const std::string starthost_host = rootfs_dir + "/Programs/Start/starthost.exe";
+    const auto start_res = RunShellBinaryProbe(
+        "starthost",
+        starthost_host,
+        "C:\\Programs\\Start\\StartHost.exe",
+        profile_dir, rootfs_dir, sys32_dir, tmp_dir,
+        apiset, reg, /*append_log=*/true);
+
+    if (!start_res.ran) {
+        std::cerr << "StartHost.exe probe failed to start\n";
+        return 1;
+    }
+
+    std::cout << "\n=== Phase 4C Summary ===\n"
+              << "  sihost.exe    : terminated=" << (sihost_res.terminated ? "yes" : "no")
+              << " exit=0x" << std::hex << sihost_res.exit_code << std::dec
+              << " syscalls=" << sihost_res.total_syscalls
+              << " unimpl_nt=" << sihost_res.unimpl_nt_count
+              << " win32k=" << sihost_res.win32k_count
+              << " modules=" << sihost_res.loaded_module_count << "\n"
+              << "  StartHost.exe : terminated=" << (start_res.terminated ? "yes" : "no")
+              << " exit=0x" << std::hex << start_res.exit_code << std::dec
+              << " syscalls=" << start_res.total_syscalls
+              << " unimpl_nt=" << start_res.unimpl_nt_count
+              << " win32k=" << start_res.win32k_count
+              << " modules=" << start_res.loaded_module_count
+              << " threads=" << start_res.threads_created << "\n";
+
+    if (!sihost_res.terminated || sihost_res.exit_code != 0 || sihost_res.unimpl_nt_count != 0) {
+        std::cerr << "FAIL: sihost.exe did not exit cleanly with 0 unimplemented NT syscalls\n";
+        return 1;
+    }
     return 0;
 }

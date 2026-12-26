@@ -23,6 +23,7 @@ constexpr NtStatus STATUS_BUFFER_TOO_SMALL      = 0xC0000023u;
 constexpr NtStatus STATUS_END_OF_FILE           = 0xC0000011u;
 constexpr NtStatus STATUS_SEMAPHORE_LIMIT_EXCEEDED = 0xC0000047u;
 constexpr NtStatus STATUS_MUTANT_NOT_OWNED      = 0xC0000046u;
+constexpr NtStatus STATUS_NO_TOKEN              = 0xC000007Cu;
 
 constexpr uint32_t kCurrentThreadPseudoHandle  = 0xFFFFFFFEu;
 
@@ -215,6 +216,11 @@ void Nt32Kernel::ResetDiagnostics() {
     threads_created_ = 0;
     total_syscalls_ = 0;
     last_unimpl_line_.clear();
+}
+
+std::vector<Nt32Kernel::MappedImageInfo> Nt32Kernel::MappedImages() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return mapped_images_;
 }
 
 void Nt32Kernel::RecordMissingFile(const std::string& nt_path) {
@@ -1364,6 +1370,34 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         return STATUS_SUCCESS;
     });
 
+    RegisterSyscall("NtDuplicateObject", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const uint32_t src_handle = ReadSyscallArg(ctx, 1);
+        const GuestAddr dst_handle_ptr = ReadSyscallArg(ctx, 3);
+        if (dst_handle_ptr == 0) {
+            return STATUS_SUCCESS;
+        }
+        std::shared_ptr<KernelHandleObject> obj;
+        if (src_handle == kCurrentThreadPseudoHandle) {
+            obj = std::make_shared<KernelHandleObject>();
+            obj->kind = KernelHandleObject::Kind::Thread;
+            obj->thread_id = CurrentTid();
+        } else if (src_handle == 0xFFFFFFFFu) {
+            obj = std::make_shared<KernelHandleObject>();
+            obj->kind = KernelHandleObject::Kind::Event;
+            obj->path_or_key = "CurrentProcess";
+        } else {
+            obj = LookupHandle(src_handle);
+            if (!obj) {
+                return STATUS_INVALID_HANDLE;
+            }
+        }
+        const uint32_t new_h = AllocHandlePtr(std::move(obj));
+        if (!arena.WriteValue(dst_handle_ptr, new_h)) {
+            return STATUS_ACCESS_VIOLATION;
+        }
+        return STATUS_SUCCESS;
+    });
+
     RegisterSyscall("NtQueryInformationFile", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
         const uint32_t h = ReadSyscallArg(ctx, 0);
         const GuestAddr buf_ptr = ReadSyscallArg(ctx, 2);
@@ -1404,6 +1438,23 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         }
         if (freq_ptr != 0) {
             arena.WriteValue(freq_ptr, freq);
+        }
+        return STATUS_SUCCESS;
+    });
+
+    RegisterSyscall("NtQuerySystemTime", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        // NTSTATUS NtQuerySystemTime(PLARGE_INTEGER SystemTime)
+        const GuestAddr time_ptr = ReadSyscallArg(ctx, 0);
+        if (time_ptr == 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        constexpr int64_t kEpochDiffTicks = 116444736000000000LL;
+        const auto now_sys = std::chrono::system_clock::now();
+        const int64_t filetime =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now_sys.time_since_epoch()).count() / 100 +
+            kEpochDiffTicks;
+        if (!arena.WriteValue(time_ptr, filetime)) {
+            return STATUS_ACCESS_VIOLATION;
         }
         return STATUS_SUCCESS;
     });
@@ -2021,18 +2072,44 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
     });
 
     // --- Registry (read-only RegfHive + in-memory write overlay) ---
-    RegisterSyscall("NtOpenKey", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+    auto open_key_common = [this](CpuContext& ctx, GuestArena& arena, const char* call_name) -> NtStatus {
         const GuestAddr out_handle_ptr = ReadSyscallArg(ctx, 0);
         const GuestAddr obj_attr_ptr = ReadSyscallArg(ctx, 2);
         if (out_handle_ptr == 0) return STATUS_INVALID_PARAMETER;
-        const std::string nt_path = ReadObjectAttributesName(obj_attr_ptr);
+        std::string nt_path = ReadObjectAttributesName(obj_attr_ptr);
+        // Resolve relative key path against OBJECT_ATTRIBUTES.RootDirectory (+4)
+        GuestAddr root_dir_handle = 0;
+        if (obj_attr_ptr != 0 && arena.ReadValue(obj_attr_ptr + 4, root_dir_handle) && root_dir_handle != 0) {
+            auto root_obj = LookupHandle(root_dir_handle);
+            if (root_obj && root_obj->kind == KernelHandleObject::Kind::RegistryKey) {
+                if (root_obj->hive_name == "MACHINE") {
+                    nt_path = "\\REGISTRY\\MACHINE\\" + nt_path;
+                } else {
+                    nt_path = "\\REGISTRY\\MACHINE\\" + root_obj->hive_name +
+                              (root_obj->path_or_key.empty() ? "" : "\\" + root_obj->path_or_key) +
+                              (nt_path.empty() ? "" : "\\" + nt_path);
+                }
+            }
+        }
         if (trace_syscalls_) {
-            Logger::Instance().Log(LogTag::SYSCALL, "  NtOpenKey path=\"" + nt_path + "\"");
+            Logger::Instance().Log(LogTag::SYSCALL, std::string("  ") + call_name + " path=\"" + nt_path + "\"");
+        }
+        // Support opening the \REGISTRY\MACHINE root handle itself
+        std::string lc = ToLower(nt_path);
+        while (!lc.empty() && lc.back() == '\\') lc.pop_back();
+        if (lc == "\\registry\\machine") {
+            KernelHandleObject obj;
+            obj.kind = KernelHandleObject::Kind::RegistryKey;
+            obj.hive_name = "MACHINE";
+            const uint32_t h = AllocHandle(std::move(obj));
+            arena.WriteValue(out_handle_ptr, h);
+            return STATUS_SUCCESS;
         }
         std::string hive, subkey;
         if (!ParseRegistryNtPath(nt_path, hive, subkey)) {
             return STATUS_OBJECT_NAME_NOT_FOUND;
         }
+        while (!subkey.empty() && subkey.back() == '\\') subkey.pop_back();
         bool in_overlay = false;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
@@ -2049,6 +2126,14 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         const uint32_t h = AllocHandle(std::move(obj));
         arena.WriteValue(out_handle_ptr, h);
         return STATUS_SUCCESS;
+    };
+
+    RegisterSyscall("NtOpenKey", [open_key_common](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        return open_key_common(ctx, arena, "NtOpenKey");
+    });
+
+    RegisterSyscall("NtOpenKeyEx", [open_key_common](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        return open_key_common(ctx, arena, "NtOpenKeyEx");
     });
 
     RegisterSyscall("NtCreateKey", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
@@ -2277,7 +2362,7 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
                     img_name = img_name.substr(slash + 1);
                 }
                 std::lock_guard<std::mutex> lock(state_mutex_);
-                mapped_images_.push_back(MappedImageRange{target_base, nt.OptionalHeader.SizeOfImage, std::move(img_name)});
+                mapped_images_.push_back(MappedImageInfo{target_base, nt.OptionalHeader.SizeOfImage, std::move(img_name)});
             }
             arena.WriteValue(base_ptr_addr, target_base);
             if (view_size_ptr) arena.WriteValue(view_size_ptr, nt.OptionalHeader.SizeOfImage);
@@ -2732,6 +2817,20 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         arena.WriteValue(out_handle_ptr, h);
         Logger::Instance().Log(LogTag::SYSCALL, "STUB NtOpenProcessTokenEx -> STATUS_SUCCESS");
         return STATUS_SUCCESS;
+    });
+
+    RegisterSyscall("NtOpenThreadToken", [this](CpuContext&, GuestArena&) -> NtStatus {
+        if (trace_syscalls_) {
+            Logger::Instance().Log(LogTag::SYSCALL, "NtOpenThreadToken -> STATUS_NO_TOKEN");
+        }
+        return STATUS_NO_TOKEN;
+    });
+
+    RegisterSyscall("NtOpenThreadTokenEx", [this](CpuContext&, GuestArena&) -> NtStatus {
+        if (trace_syscalls_) {
+            Logger::Instance().Log(LogTag::SYSCALL, "NtOpenThreadTokenEx -> STATUS_NO_TOKEN");
+        }
+        return STATUS_NO_TOKEN;
     });
 
     RegisterSyscall("NtAdjustPrivilegesToken", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {

@@ -51,6 +51,23 @@ bool MinimalWithExesFilter(const std::string& rel_path) {
     return EndsWith(sub, ".exe");
 }
 
+bool ShellMainOsFilter(const std::string& rel_path) {
+    const std::string lc = ToLower(rel_path);
+    return lc.rfind("windows/system32/", 0) == 0 ||
+           lc.rfind("windows/systemapps/", 0) == 0 ||
+           lc.rfind("windows/systemresources/", 0) == 0 ||
+           lc.rfind("windows/globalization/", 0) == 0 ||
+           lc.rfind("windows/fonts/", 0) == 0 ||
+           lc.rfind("programs/", 0) == 0 ||
+           lc.rfind("program files/windowsapps/", 0) == 0;
+}
+
+enum class UnpackMode {
+    Full,
+    Minimal,
+    Shell,
+};
+
 int CmdListSys32(const std::string& ffu_path, const std::string& ext_filter) {
     ffubox::prep::FfuDisk disk;
     std::string err;
@@ -217,7 +234,7 @@ int CmdInspect(const std::string& ffu_path, bool deep) {
     return 0;
 }
 
-int CmdUnpack(const std::string& ffu_path, const std::string& out_dir, bool minimal, bool include_exes) {
+int CmdUnpack(const std::string& ffu_path, const std::string& out_dir, UnpackMode mode, bool include_exes) {
     ffubox::prep::FfuDisk disk;
     std::string err;
     if (!disk.OpenFile(ffu_path, &err)) {
@@ -244,12 +261,17 @@ int CmdUnpack(const std::string& ffu_path, const std::string& out_dir, bool mini
     std::vector<std::pair<std::string, std::string>> casefold_entries;
     ffubox::prep::ExtractStats stats;
     ffubox::prep::ExtractFilter filter;
-    if (minimal) {
+    const char* mode_name = "full";
+    if (mode == UnpackMode::Minimal) {
+        mode_name = "minimal";
         filter = include_exes ? ffubox::prep::ExtractFilter(MinimalWithExesFilter)
                               : ffubox::prep::ExtractFilter(MinimalMainOsFilter);
+    } else if (mode == UnpackMode::Shell) {
+        mode_name = "shell";
+        filter = ffubox::prep::ExtractFilter(ShellMainOsFilter);
     }
 
-    std::cout << "Extracting MainOS (" << (minimal ? "minimal" : "full") << ") -> " << rootfs_dir << "...\n";
+    std::cout << "Extracting MainOS (" << mode_name << ") -> " << rootfs_dir << "...\n";
     if (!ntfs.ExtractTree(rootfs_dir, filter, casefold_entries, stats, &err)) {
         std::cerr << "Error extracting MainOS: " << err << "\n";
         return 3;
@@ -260,7 +282,7 @@ int CmdUnpack(const std::string& ffu_path, const std::string& out_dir, bool mini
               << " bytes=" << stats.bytes_written << "\n";
 
     // Extract FAT32 boot/device partitions on full unpack
-    if (!minimal) {
+    if (mode == UnpackMode::Full) {
         for (const char* pname : {"EFIESP", "PLAT", "DPP"}) {
             const auto* part = disk.FindPartition(pname);
             if (!part || part->detected_fs != "FAT32") continue;
@@ -351,7 +373,7 @@ int main(int argc, char** argv) {
         std::cerr << "Usage:\n"
                   << "  ffubox-prep inspect <firmware.ffu>\n"
                   << "  ffubox-prep list-sys32 <firmware.ffu> [ext_filter]\n"
-                  << "  ffubox-prep unpack <firmware.ffu> <out_profile_dir> [--minimal] [--extract-exes]\n"
+                  << "  ffubox-prep unpack <firmware.ffu> <out_profile_dir> [--minimal] [--extract-exes] [--shell]\n"
                   << "  ffubox-prep inspect-ffu <firmware.ffu>\n"
                   << "  ffubox-prep extract-ssn <ntdll.dll|win32u.dll>\n"
                   << "  ffubox-prep init-profile <RM-1085|RM-875|RM-937|RM-801|1030> <out_dir>\n";
@@ -369,14 +391,15 @@ int main(int argc, char** argv) {
         return CmdInspect(argv[2], false);
     }
     if (cmd == "unpack" && argc >= 4) {
-        bool minimal = false;
+        UnpackMode mode = UnpackMode::Full;
         bool include_exes = false;
         for (int i = 4; i < argc; ++i) {
             const std::string arg = argv[i];
-            if (arg == "--minimal") minimal = true;
+            if (arg == "--minimal") mode = UnpackMode::Minimal;
+            if (arg == "--shell") mode = UnpackMode::Shell;
             if (arg == "--extract-exes") include_exes = true;
         }
-        return CmdUnpack(argv[2], argv[3], minimal, include_exes);
+        return CmdUnpack(argv[2], argv[3], mode, include_exes);
     }
     if (cmd == "extract-ssn" && argc >= 3) {
         ffubox::nt32::SsnTable table;
