@@ -605,3 +605,17 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 - **Result**: `Cn::Process::NotifyOutOfMemory()` is completely cleared (`OutputDebugString Messages [0]`). `StartMenu.DLL` loads and executes, along with `ShellControls.DLL`, `ShellFrameRes.DLL`, `ShellControlsAssets1440x2560.DLL`, `Persona.DLL`, and `XmlLite.dll`.
 - **D3D11Hle Stats**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `syscalls=2553`, `modules=91`, `threads=3`.
 - **Next Blocker**: `StartMenu.dll` executes into `StartMenu.dll+0x9449c` (`LR=StartMenu.dll+0x57d88`), hitting `Dynarmic ExceptionRaised(0)` (`__fastfail(7)` / `FAST_FAIL_FATAL_APP_EXIT`, `R0=0x7`). Next pass should inspect `StartMenu.dll+0x57d88` to see what caused the fatal exit.
+
+## 22. Phase 5C.9: Clear `StartMenu.dll+0x57d88` `__fastfail(7)` via `CoInitializeSecurity` HLE
+
+### 1. Root Cause
+- `StartMenu.dll+0x57d88` is only the return of the ETW logger `0x57b5c`; the real fastfail is `wil` `ReportFailure` (`0x5577c`, type 4 = FailFast) taking the cold stub `0x9449a` (`movs r0,#7; udf #0xfb`).
+- A stack dump at the fastfail showed `hr=0x8007000e` (`E_OUTOFMEMORY`), file `src\media\shell\product\start\ui\entrypoint.cpp`, line `0xf0`, return into `StartMenu.dll+0x7ec06`.
+- That site (`+0x7ebee`) calls the imported `CoInitializeSecurity` (`api-ms-win-core-com-l1-1-1`), tolerating only `RPC_E_TOO_LATE`. Real `combase` returned `E_OUTOFMEMORY` under emulation.
+
+### 2. Implementation & Results
+- [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp): `RegisterExportHook("combase.dll", "CoInitializeSecurity")` returns `S_OK`.
+- [cpu_dynarmic.cpp](file:///Users/kyro/Downloads/FFUBox/core/src/cpu_dynarmic.cpp): `ExceptionRaised` now dumps stack code pointers/strings when `R0==7` (fastfail diagnostics).
+- **Result**: `__fastfail` cleared. `StartHost.exe` runs to the 15s watchdog (idle at `ntdll.dll+0x1dcce`), `syscalls=6051`, `threads=4`, `modules=91`, `unimpl_nt=2`.
+- **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3`, `RTVs/SRVs=0/2`, `VS/PS=0/0`.
+- **Next Blocker**: no render activity; StartHost waits idle. Inspect the 2 unimplemented NT syscalls and why the Start UI (`Main.uix#Frame`) never issues draws/Present.

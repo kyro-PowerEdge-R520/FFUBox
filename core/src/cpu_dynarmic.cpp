@@ -321,6 +321,31 @@ public:
             << " R1=0x" << jit_->Regs()[1]
             << " R2=0x" << jit_->Regs()[2]
             << " R3=0x" << jit_->Regs()[3];
+        if (ex == Dynarmic::A32::Exception::UndefinedInstruction && jit_->Regs()[0] == 7) {
+            // __fastfail diagnostics: dump code pointers and ASCII/UTF-16 strings from the stack.
+            uint32_t sp = jit_->Regs()[13];
+            for (uint32_t i = 0; i < 0x1800 / 4; ++i) {
+                uint32_t w = 0;
+                if (arena_.Read(sp + i * 4, &w, 4) != STATUS_SUCCESS) break;
+                char s[48] = {};
+                if (w > 0x10000 && arena_.Read(w, s, 40) == STATUS_SUCCESS) {
+                    bool a = s[0] >= 0x20 && s[0] < 0x7f && s[1] >= 0x20 && s[1] < 0x7f && s[2] >= 0x20 && s[2] < 0x7f;
+                    bool u = s[0] >= 0x20 && s[0] < 0x7f && s[1] == 0 && s[2] >= 0x20 && s[2] < 0x7f && s[3] == 0;
+                    if (a || u) {
+                        std::string t;
+                        for (int k = 0; k < 40 && (a ? s[k] : (k % 2 == 0 ? s[k] : 'x')) && (a || k % 2 == 1 ? true : true); ++k) {
+                            if (!a && (k % 2)) continue;
+                            t += (s[k] >= 0x20 && s[k] < 0x7f) ? s[k] : '.';
+                            if (!a && s[k + 1] != 0) { }
+                        }
+                        fprintf(stderr, "[FASTFAIL-STACK] sp+0x%x = 0x%x %s \"%s\"\n", i * 4, w, a ? "A" : "W", t.c_str());
+                        continue;
+                    }
+                }
+                if (w >= 0x2300000 && w < 0x2600000) fprintf(stderr, "[FASTFAIL-STACK] sp+0x%x = 0x%x\n", i * 4, w);
+                else if (i < 64) fprintf(stderr, "[FASTFAIL-STACK] sp+0x%x = 0x%x\n", i * 4, w);
+            }
+        }
         last_error_ = oss.str();
         jit_->HaltExecution();
     }

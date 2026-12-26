@@ -1212,6 +1212,12 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
 
     auto& hle = kernel.HlePatcher();
 
+    // Phase 5C.9: real combase CoInitializeSecurity fails with E_OUTOFMEMORY under emulation,
+    // which StartMenu's FAIL_FAST path (entrypoint.cpp:0xf0) turns into __fastfail(7).
+    hle.RegisterExportHook("combase.dll", "CoInitializeSecurity", [](ThunkCallContext& tc) {
+        tc.SetReturnU32(0); // S_OK
+    });
+
     hle.RegisterExportHook("CoreMessaging.dll", "CoreUICreate", [this](ThunkCallContext& tc) {
         const uint32_t r0 = tc.ReadArgU32(0);
         const uint32_t r1 = tc.ReadArgU32(1);
