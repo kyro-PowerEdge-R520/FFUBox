@@ -1212,10 +1212,12 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         if (out_handle_ptr == 0) return STATUS_INVALID_PARAMETER;
 
         const std::string nt_lc = ToLower(nt_name);
-        if (nt_lc == "\\device\\cng") {
+        if (nt_lc == "\\device\\cng" ||
+            nt_lc == "\\device\\deviceapi" ||
+            nt_lc.rfind("\\device\\deviceapi\\", 0) == 0) {
             KernelHandleObject obj;
             obj.kind = KernelHandleObject::Kind::File;
-            obj.path_or_key = "\\Device\\CNG";
+            obj.path_or_key = nt_name;
             const uint32_t h = AllocHandle(std::move(obj));
             arena.WriteValue(out_handle_ptr, h);
             if (io_status_ptr != 0) {

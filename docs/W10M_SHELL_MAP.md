@@ -593,3 +593,15 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 - **Result**: `PageManager::ActivateSession` -> `PageManager::SetActiveSession` (`0x1001e7a0`) succeeded cleanly! `UIXMobile.dll` then resolved `res://StartMenu!Main.uix#Frame` and mapped `C:\Windows\System32\StartMenu.DLL` (`0x033e0000`, `size=0x1af000`), advancing from `2312` to `2744` syscalls (`Msgs=230/230`, `vtable[28] enters=258`).
 - **D3D11Hle Stats**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases), `RTVs/SRVs=0/2`, `VS/PS=0/0`.
 - **Next Blocker**: `StartHost.exe` logged `OutputDebugString: Cn::Process::NotifyOutOfMemory().` and exited with `0xd00001ad` shortly after mapping `StartMenu.DLL`. Next pass should trace the failing allocation/call leading into `Cn::Process::NotifyOutOfMemory()`.
+
+## 21. Phase 5C.8: Clear `NotifyOutOfMemory` via `\Device\DeviceApi\CMApi` Virtual Device
+
+### 1. Root Cause
+- Immediately after `StartMenu.DLL` and its dependency graph (including `cfgmgr32.dll` at `0x03b50000`) were mapped, `cfgmgr32.dll`'s `DllMain` (`LR=0x3b5606f`) called `NtCreateFile("\Device\DeviceApi\CMApi")`.
+- Because `nt_kernel.cpp` returned `STATUS_OBJECT_NAME_NOT_FOUND` (`0xC0000034`), `cfgmgr32.dll` `DllMain` failed, causing `LdrLoadDll` to abort and unmap `StartMenu.DLL` and all newly mapped dependencies, which triggered `OutputDebugString: Cn::Process::NotifyOutOfMemory().` and exit `0xd00001ad`.
+
+### 2. Implementation & Run Results
+- In [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp), extended the virtual device check in `NtCreateFile`/`NtOpenFile` alongside `\Device\CNG` to return a `KernelHandleObject::Kind::File` handle with `STATUS_SUCCESS` (`FILE_OPENED`) for `\Device\DeviceApi` and `\Device\DeviceApi\*`.
+- **Result**: `Cn::Process::NotifyOutOfMemory()` is completely cleared (`OutputDebugString Messages [0]`). `StartMenu.DLL` loads and executes, along with `ShellControls.DLL`, `ShellFrameRes.DLL`, `ShellControlsAssets1440x2560.DLL`, `Persona.DLL`, and `XmlLite.dll`.
+- **D3D11Hle Stats**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `syscalls=2553`, `modules=91`, `threads=3`.
+- **Next Blocker**: `StartMenu.dll` executes into `StartMenu.dll+0x9449c` (`LR=StartMenu.dll+0x57d88`), hitting `Dynarmic ExceptionRaised(0)` (`__fastfail(7)` / `FAST_FAIL_FATAL_APP_EXIT`, `R0=0x7`). Next pass should inspect `StartMenu.dll+0x57d88` to see what caused the fatal exit.
