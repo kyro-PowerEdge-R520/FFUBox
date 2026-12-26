@@ -541,3 +541,17 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 - Wired `CoreUIClientCreate::vtable[11](this, session, flags, session_cb)` in [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp) to enqueue `session_cb->vtable[4](session_cb, nav_type=1, 0, 0)` onto `tid=104`'s `ICoreUI` loop.
 - **Run 1 (`nav_type=0`)**: `CoreUIClientCreate::vtable[11]` fired cleanly (`cb_fn4=UIXMobile.dll+0x184f8`, `Msgs enqueued=224`, `Msgs dispatched=224`, `vtable[28] enters=952`; `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Buffers=3`, `Textures=3`, `RTV/SRV=0/2`, `Present=0`). Disassembly of `0x100182de` showed `nav_type=1` is required to enter `0x1001836a..0x183e4`.
 - **Run 2 (`nav_type=1`)**: `test_w10m_shell` hit a pre-`vtable[11]` thread-scheduling spin (`syscalls=198069`, `threads=2`, `dxgi=0`, `d3d11=0`) before `tid=104` reached `CoreUIClientCreate::vtable[11]`. Next pass should investigate the `tid=104`/`tid=108` scheduling spin and verify `UIXMobile.dll+0x1836a..0x18490` execution with `nav_type=1`.
+
+## 17. Phase 5C.4: `CoreUIClientCreate::vtable[11]` `CoreUISessionClient` Out-Param & `nav_type=1` Execution
+
+### 1. Run 1 (`nav_type=1` Fault at `UIXMobile.dll+0x183cc`)
+- Running `./build-dynarmic/test_w10m_shell` did not spin; `tid=104` reached `CoreUIClientCreate::vtable[11]` and dispatched `session_cb->vtable[4](session_cb, nav_type=1, 0, 0)` into `UIXMobile.dll+0x1836a..0x183cc`.
+- `StartHost.exe` faulted with `Memory fault (read32) at VA=0x0 PC=0x13183cc` (`UIXMobile.dll+0x183cc`: `ldr.w r3, [r8, #0x28]`).
+- Disassembly of `UIXMobile.dll+0x187ca..0x187da` showed `CoreUIClientCreate::vtable[11]` takes a 5th argument on the stack (`[sp+0] = &Session->0x28`, i.e. `out_session_client`).
+
+### 2. Fix & Run 2 Results
+- Updated `CoreUIClientCreate::vtable[11]` in [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp) to read `out_ptr = tc.ReadArgU32(4)` and write a 64-slot `CoreUISessionClient` fake COM object to `*out_ptr`.
+- **Run 2**: `StartHost.exe` executed past `UIXMobile.dll+0x183cc` with zero faults (`CPU LastError: <none>`, `syscalls=5841`, `unimpl_nt=0`, `win32k=8`, `modules=86`, `threads=3`, `Msgs enqueued/dispatched=224/224`, `vtable[28] enters=948`, hitting the 15s watchdog).
+- `UIXMobile.dll` invoked `CoreUISessionClient::vtable[31](this, &out_uri)` (`UIXMobile.dll+0x183da`) and `CoreUISessionClient::vtable[28](this, &out_val)` (`UIXMobile.dll+0x18410`).
+- **D3D11Hle Stats**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases), `RTVs/SRVs=0/2`, `VS/PS=0/0`.
+- **Next Blocker**: `CoreUISessionClient::vtable[31]` (`+0x7c`, `UIXMobile.dll+0x183da`) and `vtable[28]` (`+0x70`, `UIXMobile.dll+0x18410`) currently return `S_OK` without populating their out-parameters, so `UIXMobile.dll+0x18410+` does not populate `m_cVisibleRenderables` and `tid=108` continues polling `IDXGISwapChain::slot[16]/[17]` with 0 draw calls.

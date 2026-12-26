@@ -881,9 +881,13 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
     }
 
     if (std::strcmp(tag, "CoreUIClientCreate") == 0 && slot == 11) {
-        // CoreUIClientCreate::vtable[11](this, a1=session, a2=flags, a3=session_cb) (UIXMobile.dll+0x187dc)
-        // session_cb (UIXMobile.dll vtable 0x10002388) slot[4] = 0x100184f9(this, nav_id=0, uri=NULL, buf=NULL)
-        // posts UIXMobile.dll+0x18255 -> 0x100183e4 (L"res://StartMenu!Main.uix#Frame").
+        // CoreUIClientCreate::vtable[11](this, a1=session, a2=flags, a3=session_cb, [sp+0]=&out_session_client)
+        // (UIXMobile.dll+0x187dc). Writes fake CoreUISessionClient to *out_ptr (Session+0x28), and enqueues
+        // session_cb (UIXMobile.dll vtable 0x10002388) slot[4] = 0x100184f9(this, nav_type=1, uri=NULL, buf=NULL)
+        // which posts UIXMobile.dll+0x18255 -> 0x1001836a..0x100183e4 (L"res://StartMenu!Main.uix#Frame").
+        const GuestAddr out_ptr = tc.ReadArgU32(4);
+        const GuestAddr fake_client = MakeFakeComObject("CoreUISessionClient", 64);
+        if (out_ptr != 0) tc.Arena().WriteValue(out_ptr, fake_client);
         GuestAddr owner_coreui = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -910,6 +914,7 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         std::ostringstream oss;
         oss << "[HLE-COM]   -> CoreUIClientCreate::vtable[11] session=0x"
             << std::hex << a1 << " cb=0x" << a3
+            << " client=0x" << fake_client << " -> *0x" << out_ptr
             << " cb_fn4=" << kernel_->SymbolizeAddress(cb_fn4)
             << " owner=0x" << owner_coreui << " (S_OK)";
         Logger::Instance().Log(LogTag::THUNK, oss.str());
