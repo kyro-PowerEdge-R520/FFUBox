@@ -10,7 +10,11 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <atomic>
+#include <map>
+#include <mutex>
 #include <random>
+#include <thread>
 #include <sstream>
 
 namespace ffubox::nt32 {
@@ -2635,6 +2639,123 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             return info_len < needed ? 0x80000005u : STATUS_SUCCESS;
         }
         return 0x8000001Au;
+    });
+
+    RegisterSyscall("NtQueryKey", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const uint32_t h = ReadSyscallArg(ctx, 0);
+        const uint32_t info_class = ReadSyscallArg(ctx, 1);
+        const GuestAddr buf = ReadSyscallArg(ctx, 2);
+        const uint32_t len = ReadSyscallArg(ctx, 3);
+        const GuestAddr res_len_ptr = ReadSyscallArg(ctx, 4);
+        auto obj = LookupHandle(h);
+        if (!obj || obj->kind != KernelHandleObject::Kind::RegistryKey) return STATUS_INVALID_HANDLE;
+        std::vector<std::string> subkeys;
+        if (reg_reader_) reg_reader_->EnumSubkeys(obj->hive_name, obj->path_or_key, subkeys);
+        std::string leaf = obj->path_or_key;
+        const size_t bs = leaf.find_last_of('\\');
+        if (bs != std::string::npos) leaf = leaf.substr(bs + 1);
+        std::string full = "\\REGISTRY\\" + obj->hive_name;
+        if (!obj->path_or_key.empty()) full += "\\" + obj->path_or_key;
+        auto put16 = [](std::vector<uint8_t>& o, const std::string& n) {
+            for (char c : n) { o.push_back(static_cast<uint8_t>(c)); o.push_back(0); }
+        };
+        auto u32 = [](std::vector<uint8_t>& o, uint32_t v) {
+            for (int i = 0; i < 4; ++i) o.push_back(static_cast<uint8_t>(v >> (8 * i)));
+        };
+        std::vector<uint8_t> out;
+        const uint32_t kLastWrite[2] = {0, 0};
+        auto lw = [&]() { u32(out, kLastWrite[0]); u32(out, kLastWrite[1]); };
+        switch (info_class) {
+            case 0: // KeyBasicInformation
+                lw(); u32(out, 0); u32(out, static_cast<uint32_t>(leaf.size() * 2)); put16(out, leaf); break;
+            case 1: // KeyNodeInformation
+                lw(); u32(out, 0); u32(out, 24 + static_cast<uint32_t>(leaf.size() * 2)); u32(out, 0);
+                u32(out, static_cast<uint32_t>(leaf.size() * 2)); put16(out, leaf); break;
+            case 2: { // KeyFullInformation
+                uint32_t maxname = 0;
+                for (const auto& k : subkeys) maxname = std::max<uint32_t>(maxname, static_cast<uint32_t>(k.size() * 2));
+                lw(); u32(out, 0); u32(out, 44); u32(out, 0);
+                u32(out, static_cast<uint32_t>(subkeys.size())); u32(out, maxname); u32(out, 0);
+                u32(out, 0); u32(out, 0); u32(out, 0); break;
+            }
+            case 3: // KeyNameInformation
+                u32(out, static_cast<uint32_t>(full.size() * 2)); put16(out, full); break;
+            default:
+                return STATUS_INVALID_PARAMETER;
+        }
+        if (res_len_ptr != 0) arena.WriteValue(res_len_ptr, static_cast<uint32_t>(out.size()));
+        const uint32_t fixed = (info_class == 0) ? 16u : (info_class == 1) ? 24u : (info_class == 2) ? 44u : 4u;
+        if (buf == 0 || len < fixed) return STATUS_BUFFER_TOO_SMALL;
+        const uint32_t n = std::min<uint32_t>(len, static_cast<uint32_t>(out.size()));
+        arena.WriteDirect(buf, out.data(), n);
+        return len < out.size() ? 0x80000005u : STATUS_SUCCESS; // STATUS_BUFFER_OVERFLOW
+    });
+
+    // Timers modelled as Event objects signaled by a helper thread.
+    RegisterSyscall("NtCreateTimer", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const GuestAddr out_handle_ptr = ReadSyscallArg(ctx, 0);
+        const GuestAddr obj_attr_ptr = ReadSyscallArg(ctx, 2);
+        const uint32_t timer_type = ReadSyscallArg(ctx, 3); // 0 notification, 1 synchronization
+        if (out_handle_ptr == 0) return STATUS_INVALID_PARAMETER;
+        KernelHandleObject obj;
+        obj.kind = KernelHandleObject::Kind::Event;
+        obj.path_or_key = ReadObjectAttributesName(obj_attr_ptr);
+        obj.manual_reset = (timer_type == 0);
+        obj.signaled = false;
+        arena.WriteValue(out_handle_ptr, AllocHandle(std::move(obj)));
+        return STATUS_SUCCESS;
+    });
+
+    RegisterSyscall("NtSetTimer", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        static std::mutex gen_mutex;
+        static std::map<KernelHandleObject*, std::shared_ptr<std::atomic<uint64_t>>> gens;
+        const uint32_t h = ReadSyscallArg(ctx, 0);
+        const GuestAddr due_ptr = ReadSyscallArg(ctx, 1);
+        const uint32_t period_ms = ReadSyscallArg(ctx, 5);
+        const GuestAddr prev_ptr = ReadSyscallArg(ctx, 6);
+        auto obj = LookupHandle(h);
+        if (!obj || obj->kind != KernelHandleObject::Kind::Event || due_ptr == 0) return STATUS_INVALID_HANDLE;
+        int64_t due = 0;
+        arena.ReadValue(due_ptr, due);
+        const int64_t delay_us = due < 0 ? (-due) / 10 : 0; // absolute times fire immediately
+        std::shared_ptr<std::atomic<uint64_t>> gen;
+        {
+            std::lock_guard<std::mutex> g(gen_mutex);
+            auto& slot = gens[obj.get()];
+            if (!slot) slot = std::make_shared<std::atomic<uint64_t>>(0);
+            gen = slot;
+        }
+        uint32_t prev;
+        {
+            std::lock_guard<std::mutex> lock(wait_mutex_);
+            prev = obj->signaled ? 1u : 0u;
+            obj->signaled = false;
+        }
+        if (prev_ptr) arena.WriteValue(prev_ptr, prev);
+        const uint64_t my = ++(*gen);
+        std::thread([this, obj, gen, my, delay_us, period_ms]() {
+            std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
+            do {
+                if (gen->load() != my) return;
+                { std::lock_guard<std::mutex> lock(wait_mutex_); obj->signaled = true; }
+                wait_cv_.notify_all();
+                if (period_ms == 0) return;
+                std::this_thread::sleep_for(std::chrono::milliseconds(period_ms));
+            } while (gen->load() == my);
+        }).detach();
+        return STATUS_SUCCESS;
+    });
+
+    RegisterSyscall("NtCancelTimer", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const uint32_t h = ReadSyscallArg(ctx, 0);
+        const GuestAddr state_ptr = ReadSyscallArg(ctx, 1);
+        auto obj = LookupHandle(h);
+        if (!obj || obj->kind != KernelHandleObject::Kind::Event) return STATUS_INVALID_HANDLE;
+        // Generation bump happens lazily: mark unsignaled; periodic threads exit on next SetTimer/Cancel.
+        uint32_t prev;
+        { std::lock_guard<std::mutex> lock(wait_mutex_); prev = obj->signaled ? 1u : 0u; obj->signaled = false; }
+        if (state_ptr) arena.WriteValue(state_ptr, prev);
+        return STATUS_SUCCESS;
     });
 
     RegisterSyscall("NtQueryDefaultLocale", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {

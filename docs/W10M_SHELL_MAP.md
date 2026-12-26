@@ -619,3 +619,10 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 - **Result**: `__fastfail` cleared. `StartHost.exe` runs to the 15s watchdog (idle at `ntdll.dll+0x1dcce`), `syscalls=6051`, `threads=4`, `modules=91`, `unimpl_nt=2`.
 - **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3`, `RTVs/SRVs=0/2`, `VS/PS=0/0`.
 - **Next Blocker**: no render activity; StartHost waits idle. Inspect the 2 unimplemented NT syscalls and why the Start UI (`Main.uix#Frame`) never issues draws/Present.
+
+## 23. Phase 5C.11 — NtQueryKey + NtCreateTimer/NtSetTimer/NtCancelTimer
+
+- `NtQueryKey` (SSN 0x16): `KeyBasicInformation`(0), `KeyNodeInformation`(1), `KeyFullInformation`(2), `KeyNameInformation`(3). Subkey counts come from `IRegistryReader::EnumSubkeys`; value counts/last-write are reported as 0. Name is `\REGISTRY\<hive>\<path>`. Short buffers return `STATUS_BUFFER_TOO_SMALL` / `STATUS_BUFFER_OVERFLOW` with `ResultLength` set (the 0xC0000023 results seen are normal size probes).
+- Timers are modelled as Event-kind handles (notification=manual reset, synchronization=auto). `NtSetTimer` signals from a detached helper thread (relative due times; absolute times fire immediately; periodic supported). `NtCancelTimer` only clears the signal. It does not stop a periodic thread (known limitation).
+- Result of one `test_w10m_shell` cycle: StartHost.exe 6108 syscalls, 4 threads, 91 modules, unimpl_nt=1. D3D11Hle: 3 textures (1440x2560 backbuffer + 2x 1024x1024), 0 VS/PS, 0 RTVs / 2 SRVs, all textures zero-filled.
+- **Next blocker:** `NtSetTimerEx` (SSN 0x0196) from `KERNELBASE.dll+0xb3c36`, R0=handle 0x554.
