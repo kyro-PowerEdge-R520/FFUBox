@@ -555,3 +555,15 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 - `UIXMobile.dll` invoked `CoreUISessionClient::vtable[31](this, &out_uri)` (`UIXMobile.dll+0x183da`) and `CoreUISessionClient::vtable[28](this, &out_val)` (`UIXMobile.dll+0x18410`).
 - **D3D11Hle Stats**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases), `RTVs/SRVs=0/2`, `VS/PS=0/0`.
 - **Next Blocker**: `CoreUISessionClient::vtable[31]` (`+0x7c`, `UIXMobile.dll+0x183da`) and `vtable[28]` (`+0x70`, `UIXMobile.dll+0x18410`) currently return `S_OK` without populating their out-parameters, so `UIXMobile.dll+0x18410+` does not populate `m_cVisibleRenderables` and `tid=108` continues polling `IDXGISwapChain::slot[16]/[17]` with 0 draw calls.
+
+## 18. Phase 5C.5: `CoreUISessionClient::vtable[31]` & `[28]` Out-Parameters
+
+### 1. Disassembly of `UIXMobile.dll+0x183cc..0x184d0`
+- `CoreUISessionClient::vtable[31](this, &out_uri)` (`UIXMobile.dll+0x183da`) writes an `LPCWSTR` initial navigation URI to `[sp+0x14]`. When non-NULL and non-empty (`ldrh r3, [r3]; cmp r3, #0`), `UIXMobile.dll+0x18468..0x18490` allocates the page object (`0x30` bytes, ctor `0x1001322c`), passes it to `0x10017344` (`Session::EnqueueNavItem(this, 2, page, 0)`), and calls `0x100172bc` (`Session::ProcessNavigationQueue`).
+- `CoreUISessionClient::vtable[28](this, &out_args_str)` (`UIXMobile.dll+0x18410`) writes an optional `LPCWSTR` to `[sp+0x18]` (safely handled as `NULL` by `0x10014e10`).
+
+### 2. Implementation & Run Results
+- Implemented `CoreUISessionClient::vtable[31]` in [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp) to store UTF-16LE `L"res://StartMenu!Main.uix#Frame"` at `this+0x20` and write its guest VA to `*a1`; implemented `CoreUISessionClient::vtable[28]` to write `0` to `*a1`.
+- **Run 1 (`test_w10m_shell`)**: Both slots fired cleanly (`CoreUISessionClient::vtable[31] uri="res://StartMenu!Main.uix#Frame" (0x7fb2a020) -> *0xfff91c`, `vtable[28] -> *0xfff920`) and `UIXMobile.dll+0x18410..0x184a2` completed `0x10017344` with zero faults (`syscalls=5862`, `unimpl_nt=0`, `win32k=8`, `modules=86`, `threads=3`, `Msgs=224/224`, `vtable[28] enters=952`).
+- **D3D11Hle Stats**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases), `RTVs/SRVs=0/2`, `VS/PS=0/0`.
+- **Next Blocker**: `0x10017344` queued the `StartMenu!Main.uix#Frame` navigation item onto `Session+0xb4` and called `0x100172bc`, which did not immediately trigger UIX page load/render. Next pass should inspect `UIXMobile.dll+0x172bc` to see what session state/gate (e.g., `OnActivated` / `OnForeground` on `session_cb`) releases the queued navigation.

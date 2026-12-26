@@ -923,6 +923,33 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         return;
     }
 
+    if (std::strcmp(tag, "CoreUISessionClient") == 0 && slot == 31) {
+        // CoreUISessionClient::vtable[31](this, &out_uri) (UIXMobile.dll+0x183da)
+        // Returns LPCWSTR initial navigation URI. Store UTF-16LE string in this+0x20.
+        static constexpr const char kStartUri[] = "res://StartMenu!Main.uix#Frame";
+        const GuestAddr str_va = tc.ReadArgU32(0) + 0x20u;
+        for (size_t i = 0; i <= sizeof(kStartUri) - 1; ++i) {
+            const uint16_t ch = static_cast<uint16_t>(static_cast<uint8_t>(kStartUri[i]));
+            tc.Arena().WriteValue(str_va + static_cast<uint32_t>(i * 2), ch);
+        }
+        if (a1 != 0) tc.Arena().WriteValue(a1, str_va);
+        std::ostringstream oss;
+        oss << "[HLE-COM]   -> CoreUISessionClient::vtable[31] uri=\"" << kStartUri
+            << "\" (0x" << std::hex << str_va << ") -> *0x" << a1 << " (S_OK)";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "CoreUISessionClient") == 0 && slot == 28) {
+        // CoreUISessionClient::vtable[28](this, &out_args_str) (UIXMobile.dll+0x18410)
+        // Optional LPCWSTR launch args/entry string; NULL is safely handled by 0x10014e10.
+        if (a1 != 0) tc.Arena().WriteValue(a1, uint32_t{0});
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
     if (std::strcmp(tag, "CoreUIClientCreate") == 0 && slot == 9) {
         // CoreUIClientCreate::vtable[9](this, a1=cb_obj, &out_obj) (UIXMobile.dll+0x1e3aa)
         const GuestAddr fake = MakeFakeComObject("CoreUIConnection", 64);
