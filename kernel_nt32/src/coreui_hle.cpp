@@ -898,8 +898,24 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         }
         GuestAddr cb_vtbl = 0;
         GuestAddr cb_fn4 = 0;
+        GuestAddr cb_fn5 = 0;
+        GuestAddr cb_fn7 = 0;
         if (a3 != 0 && tc.Arena().ReadValue(a3, cb_vtbl) && cb_vtbl != 0) {
             tc.Arena().ReadValue(cb_vtbl + 16u, cb_fn4);
+            tc.Arena().ReadValue(cb_vtbl + 20u, cb_fn5);
+            tc.Arena().ReadValue(cb_vtbl + 28u, cb_fn7);
+        }
+        if (owner_coreui != 0 && cb_fn5 != 0) {
+            // session_cb::vtable[5] (0x100185bd) posts 0x100185ad -> 0x10017cc0, which registers
+            // Session in PageManager+0x3c via 0x1001e73c so ActivateSession (0x1001e6d4) finds it.
+            QueuedTask reg_task;
+            reg_task.target_coreui = owner_coreui;
+            reg_task.target_handler_id = 0;
+            reg_task.callback_fn = cb_fn5 & ~1u;
+            reg_task.callback_ctx = a3;
+            reg_task.buf_va = 0;
+            reg_task.msg_size = 0;
+            EnqueueTask(reg_task);
         }
         if (owner_coreui != 0 && cb_fn4 != 0) {
             QueuedTask task;
@@ -911,11 +927,25 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             task.msg_size = 0;
             EnqueueTask(task);
         }
+        if (owner_coreui != 0 && cb_fn7 != 0) {
+            // session_cb::vtable[7] (0x10018235) posts 0x100181cd, which checks Session+0xf0 & 0x80
+            // (set by vtable[4]) and calls PageManager::ActivateSession (0x1001e6d4 -> 0x1001e7a0).
+            QueuedTask act_task;
+            act_task.target_coreui = owner_coreui;
+            act_task.target_handler_id = 0;
+            act_task.callback_fn = cb_fn7 & ~1u;
+            act_task.callback_ctx = a3;
+            act_task.buf_va = 0;
+            act_task.msg_size = 0;
+            EnqueueTask(act_task);
+        }
         std::ostringstream oss;
         oss << "[HLE-COM]   -> CoreUIClientCreate::vtable[11] session=0x"
             << std::hex << a1 << " cb=0x" << a3
             << " client=0x" << fake_client << " -> *0x" << out_ptr
+            << " cb_fn5=" << kernel_->SymbolizeAddress(cb_fn5)
             << " cb_fn4=" << kernel_->SymbolizeAddress(cb_fn4)
+            << " cb_fn7=" << kernel_->SymbolizeAddress(cb_fn7)
             << " owner=0x" << owner_coreui << " (S_OK)";
         Logger::Instance().Log(LogTag::THUNK, oss.str());
         std::fprintf(stderr, "  %s\n", oss.str().c_str());
