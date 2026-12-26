@@ -322,3 +322,31 @@ Observed sequence in `test_w10m_shell` (`fastmem=true`, `threads=1`, `exit=0x0`,
 - Verified Android build: `./android/gradlew -p android assembleDebug` -> `BUILD SUCCESSFUL`.
 
 
+
+## 11. Phase 5B: Real `ICoreUI` Task Dispatch (partial — graphics entry points NOT yet reached)
+
+### Module
+`CoreUiHle` ([coreui_hle.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/coreui_hle.h) / [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)) replaces the inline Phase 5A shim. `Install(kernel, arena, thunks)` registers the `CoreMessaging`/`CoreUIComponents`/`dwmmobile`/`dxgi`/`d3d11` export hooks; `RequestStop()` unblocks pumps. Pool moved to `0x7FB20000` (the old `0x7FD00000` collided with `kSharedSectionBase`). `CoreUICreate` returns one `ICoreUI` per host thread.
+
+### Decoded `ICoreUI` ABI (W10M 10586, ARMNT, `this` = R0)
+| Slot | Signature / behaviour |
+| :-- | :-- |
+| 5 | `(this, &out_id)` endpoint id |
+| 9, 15 | `(this, fn, ctx, ..., &out_obj)` return a COM timer/registration object (callers use its vtable[4]/[6]) |
+| 10, 11 | `(this, fn, ctx, flags, &out_handler_id)` register handler `HRESULT fn(ctx, msg_buf, msg_size)` (`UIXRender+0x39074`, `+0x45fac`, `UIXn+0x5ca84`) |
+| 19 | `(this, target_handler_id, flags=3, buf, size)` post copy of `buf` to handler's owning `ICoreUI` queue |
+| 21 | `(this, target_handler_id, flags=3, size, &out_buf)` allocate message buffer; caller fills it **after** return, so it is committed at the thread's next slot 21/19/28 |
+| 28 | message pump, implemented as a Thumb-2 loop in guest memory (`pool+0x200`): `svc #0xFE` pops a task, `blx fn(ctx, buf, size)`, repeat |
+| 29 | quit the pump (returns from slot 28 with S_OK) |
+
+### New kernel support
+`NtReadVirtualMemory`, `NtAddAtomEx/NtAddAtom`, `NtQueryWnfStateData`, `NtWaitForAlertByThreadId`, `NtAlertThreadByThreadId`; `BASE_STATIC_SERVER_DATA.SysInfo` (PageSize etc.; fixes a `__brkdiv0` in `GlobalMemoryStatusEx`); `NtUserInitialize` now fills `USERCONNECT.siClient`, DISPLAYINFO and a 1440x2560 MONITOR; win32k `0x10FC` (GetCurrentDpiInfo).
+
+### Live results
+- `tid=104` messages are executed natively on `tid=108`; replies flow back via slot 19 to `UIXn+0x5ca84`.
+- `UIXRender` loads `d3d11.dll` and `dxgi.dll` (hooks patched; DllMain succeeds) and sends a caps-style reply (`1 4 0x100001f 1 5 2 0x1000 0x1000 0 0 0x4000000 ...`).
+- **`CreateDXGIFactory1`, `D3D11CreateDevice*` and `InitializeBridgedDWM` were NOT invoked** (hook counters all 0). After the caps reply, `tid=104` enters a poll loop (post `[2,0x1000001,2,0xc0010]`, receive `[1,2,0,0x1000001]`, slot 29) tens of thousands of times until StartHost exits 0. The state it polls for is not yet identified.
+- Results are slightly non-deterministic across runs (threading).
+
+### Next (Phase 5B-2)
+Identify what the poll loop waits for (likely a field in the slot-19 reply or an object created by messages `0x2d/0x2e/0x22`), then the graphics-creation path should fire; hook parameter logging is already in place.

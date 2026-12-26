@@ -19,6 +19,7 @@ constexpr uint32_t kDefaultPid           = 100u;
 // Known W10M 10586 ARMNT win32k SSNs discovered dynamically via MinUser/GDI32/dcomp probes
 constexpr uint32_t kSsnNtGdiDeleteObjectApp          = 0x1005u;
 constexpr uint32_t kSsnNtGdiOpenDCW                  = 0x1011u;
+constexpr uint32_t kSsnNtGdiGetCurrentDpiInfo         = 0x10FCu;
 constexpr uint32_t kSsnNtGdiGetDeviceCaps            = 0x10FDu;
 constexpr uint32_t kSsnNtGdiInit                     = 0x1102u;
 constexpr uint32_t kSsnNtUserInitialize              = 0x1108u;
@@ -65,6 +66,23 @@ bool Win32kSubsystem::EnsureSharedInfoMapped(GuestArena& arena) {
     const uint32_t srv_flags = 0;
     arena.WriteDirect(server_info_va_, &srv_flags, sizeof(srv_flags));
 
+    // Populate minimal DISPLAYINFO (pDispInfo = shared_info_va_ + 0x4000) and primary MONITOR (+0x5000)
+    const uint32_t disp_info_va = shared_info_va_ + 0x4000u;
+    const uint32_t monitor_va = shared_info_va_ + 0x5000u;
+    const uint32_t c_monitors = 1u;
+    arena.WriteDirect(disp_info_va + 0x2Cu, &c_monitors, sizeof(c_monitors));
+    arena.WriteDirect(disp_info_va + 0x30u, &monitor_va, sizeof(monitor_va)); // pMonitorPrimary
+    arena.WriteDirect(disp_info_va + 0x34u, &monitor_va, sizeof(monitor_va)); // pMonitorFirst
+
+    // Minimal MONITOR struct (RM-1085 1440x2560)
+    const uint32_t hmon = 0x10001u;
+    const uint32_t mon_flags = 1u;
+    const int32_t rc_mon[4] = {0, 0, 1440, 2560};
+    arena.WriteDirect(monitor_va + 0x00u, &hmon, sizeof(hmon));
+    arena.WriteDirect(monitor_va + 0x0Cu, &mon_flags, sizeof(mon_flags));
+    arena.WriteDirect(monitor_va + 0x1Cu, rc_mon, sizeof(rc_mon)); // rcMonitor
+    arena.WriteDirect(monitor_va + 0x2Cu, rc_mon, sizeof(rc_mon)); // rcWork
+
     shared_info_ready_ = true;
 
     // Also map GDI shared handle table + DEVCAPS for gdi32!ModerncoreGdiInit / GetDeviceCaps
@@ -95,6 +113,20 @@ bool Win32kSubsystem::DispatchSyscall(uint32_t ssn,
         case kSsnNtGdiDeleteObjectApp: {
             out_name = "NtGdiDeleteObjectApp";
             out_status = 1u;
+            return true;
+        }
+        case kSsnNtGdiGetCurrentDpiInfo: {
+            out_name = "NtGdiGetCurrentDpiInfo";
+            const GuestAddr out_ptr = ReadArg(ctx, arena, 1);
+            if (out_ptr != 0) {
+                uint8_t dpi_info[32]{};
+                // Safe 96 DPI defaults in common DWORD slots
+                const uint32_t dpi = 96u;
+                std::memcpy(dpi_info + 0, &dpi, sizeof(dpi));
+                std::memcpy(dpi_info + 4, &dpi, sizeof(dpi));
+                arena.Write(out_ptr, dpi_info, sizeof(dpi_info));
+            }
+            out_status = STATUS_SUCCESS;
             return true;
         }
         case kSsnNtGdiGetDeviceCaps: {
@@ -175,6 +207,20 @@ bool Win32kSubsystem::DispatchSyscall(uint32_t ssn,
             const GuestAddr r1 = ReadArg(ctx, arena, 1);
             const GuestAddr r2 = ReadArg(ctx, arena, 2);
             const GuestAddr r3 = ReadArg(ctx, arena, 3);
+            // Populate USERCONNECT.siClient (0x11C bytes at r0 + 0x04) so MinUser.dll's
+            // memcpy(&gSharedInfo, &USERCONNECT.siClient, 0x11C) gets valid pointers.
+            if (r0 != 0) {
+                std::vector<uint8_t> si_client(0x11Cu, 0);
+                const uint32_t shared_info[5] = {
+                    server_info_va_,
+                    handle_entries_va_,
+                    12u,
+                    shared_info_va_ + 0x4000u,
+                    0u,
+                };
+                std::memcpy(si_client.data(), shared_info, sizeof(shared_info));
+                arena.Write(r0 + 0x04u, si_client.data(), static_cast<uint32_t>(si_client.size()));
+            }
             std::ostringstream oss;
             oss << "STUB win32k!NtUserInitialize(SSN=0x1108, R0=0x" << std::hex << r0
                 << ", R1=0x" << r1 << ", R2=0x" << r2 << ", R3=0x" << r3

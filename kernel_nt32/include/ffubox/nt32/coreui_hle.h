@@ -1,0 +1,127 @@
+#pragma once
+
+#include "ffubox/guest_arena.h"
+#include "ffubox/thunk_registry.h"
+#include "ffubox/types.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace ffubox::nt32 {
+
+class Nt32Kernel;
+
+// Reusable in-process CoreMessaging / CoreUIComponents HLE shim and
+// graphics entry-point logger (dwmmobile / DXGI / D3D11).
+//
+// Opt-in via Install(); leaves unrelated binaries untouched.
+// Implements a thread-safe per-ICoreUI work queue and emits a tiny Thumb-2
+// dispatch loop for ICoreUI::vtable[28] so guest worker threads execute
+// queued callbacks natively without re-entering Dynarmic from CallSVC.
+class CoreUiHle {
+public:
+    CoreUiHle() = default;
+    ~CoreUiHle();
+
+    CoreUiHle(const CoreUiHle&) = delete;
+    CoreUiHle& operator=(const CoreUiHle&) = delete;
+
+    bool Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& thunks);
+    void RequestStop();
+
+    struct Stats {
+        uint64_t messages_enqueued = 0;
+        uint64_t messages_dispatched = 0;
+        uint64_t v28_iterations = 0;
+        uint32_t handlers_registered = 0;
+        uint32_t coreui_instances = 0;
+        uint32_t dwm_calls = 0;
+        uint32_t dxgi_calls = 0;
+        uint32_t d3d11_calls = 0;
+    };
+
+    Stats GetStats() const;
+
+private:
+    struct RegisteredHandler {
+        GuestAddr owner_coreui = 0;
+        GuestAddr callback_fn = 0;
+        GuestAddr callback_ctx = 0;
+        uint32_t handler_id = 0;
+    };
+
+    struct QueuedTask {
+        GuestAddr target_coreui = 0;
+        uint32_t target_handler_id = 0;
+        GuestAddr callback_fn = 0;
+        GuestAddr callback_ctx = 0;
+        GuestAddr buf_va = 0;
+        uint32_t msg_size = 0;
+    };
+
+    struct CoreUiQueue {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::deque<QueuedTask> tasks;
+        uint64_t dispatched = 0;
+        bool quit_requested = false;
+    };
+
+    struct PendingMsg {
+        bool valid = false;
+        GuestAddr source_coreui = 0;
+        uint32_t target_handler_id = 0;
+        GuestAddr buf_va = 0;
+        uint32_t msg_size = 0;
+    };
+
+    GuestAddr MakeFakeComObject(const char* tag, uint32_t num_slots);
+    bool EmitDispatchLoopStub(GuestAddr stub_va, uint32_t pop_thunk_id);
+    GuestAddr AllocMsgBuffer(uint32_t size);
+
+    void CommitPendingForCaller(uint64_t caller_key);
+    void CommitAllPendingForTarget(GuestAddr target_coreui);
+    void CommitPendingMsgLocked(PendingMsg& pm);
+    void EnqueueTask(const QueuedTask& task);
+    std::shared_ptr<CoreUiQueue> GetOrCreateQueue(GuestAddr coreui_va);
+
+    void HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallContext& tc);
+    void HandlePopDispatchTask(ThunkCallContext& tc);
+
+    static uint64_t CurrentCallerKey();
+
+    Nt32Kernel* kernel_ = nullptr;
+    GuestArena* arena_ = nullptr;
+    ThunkRegistry* thunks_ = nullptr;
+
+    GuestAddr dispatch_loop_va_ = 0;
+    uint32_t next_com_off_ = 0x1000u;
+    uint32_t next_msg_off_ = 0;
+    uint32_t next_id_ = 0x101u;
+
+    std::atomic<bool> stop_requested_{false};
+    std::atomic<uint64_t> messages_enqueued_{0};
+    std::atomic<uint64_t> messages_dispatched_{0};
+    std::atomic<uint64_t> v28_iterations_{0};
+    std::atomic<uint32_t> handlers_registered_{0};
+    std::atomic<uint32_t> coreui_instances_{0};
+    std::atomic<uint32_t> dwm_calls_{0};
+    std::atomic<uint32_t> dxgi_calls_{0};
+    std::atomic<uint32_t> d3d11_calls_{0};
+
+    mutable std::mutex mutex_;
+    std::unordered_map<uint64_t, GuestAddr> coreui_by_thread_;
+    std::unordered_map<uint32_t, RegisteredHandler> handlers_;
+    std::unordered_map<GuestAddr, std::shared_ptr<CoreUiQueue>> queues_;
+    std::unordered_map<uint64_t, PendingMsg> pending_by_caller_;
+    std::unordered_map<std::string, uint32_t> slot_log_counts_;
+};
+
+} // namespace ffubox::nt32

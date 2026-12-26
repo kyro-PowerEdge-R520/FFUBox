@@ -289,6 +289,8 @@ private:
     std::vector<std::string> missing_files_;
     std::unordered_map<std::string, bool> missing_files_seen_;
     std::vector<std::string> debug_strings_;
+    std::unordered_map<std::string, uint16_t> atoms_;
+    uint16_t next_atom_ = 0xC000u;
     GuestAddr dbwin_buffer_va_ = 0;
     uint32_t threads_created_ = 0;
     uint64_t total_syscalls_ = 0;

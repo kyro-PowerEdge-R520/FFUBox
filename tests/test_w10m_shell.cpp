@@ -2,6 +2,7 @@
 #include "ffubox/guest_arena.h"
 #include "ffubox/logger.h"
 #include "ffubox/nt32/apiset.h"
+#include "ffubox/nt32/coreui_hle.h"
 #include "ffubox/nt32/nt_kernel.h"
 #include "ffubox/nt32/pe_loader.h"
 #include "ffubox/nt32/ssn_extractor.h"
@@ -155,251 +156,14 @@ ProbeResult RunShellBinaryProbe(const std::string& label,
     kernel.SetTraceSyscalls(true);
     kernel.SetStopOnUnimpl(false);
 
-    // Phase 5A: Opt-in HLE export hooks ONLY for StartHost.exe (sihost remains untouched)
-    if (label == "starthost") {
-        // Synthetic CoreUI / WinIDManager / DXGI / D3D11 COM object pool at 0x7FD00000
-        constexpr GuestAddr kFakeComPoolBase = 0x7FD00000u;
-        arena.ReserveAndCommit(kFakeComPoolBase, 0x10000u, kPageRead | kPageWrite | kPageExec);
-        auto next_com_off = std::make_shared<uint32_t>(0x1000u);
-        auto v28_count = std::make_shared<std::atomic<uint32_t>>(0);
-        auto v21_count = std::make_shared<std::atomic<uint32_t>>(0);
-        thunks.EnableDll("hle_com.dll");
-        std::function<GuestAddr(const char*, uint32_t)> make_fake_com_obj =
-            [&arena, &thunks, next_com_off, v28_count, v21_count](const char* tag, uint32_t num_slots) -> GuestAddr {
-            const GuestAddr obj_va = kFakeComPoolBase + *next_com_off;
-            const GuestAddr vtbl_va = obj_va + 0x100u;
-            *next_com_off += 0x400u;
-            arena.WriteValue(obj_va, vtbl_va);
-            for (uint32_t slot = 0; slot < num_slots; ++slot) {
-                const std::string sym = std::string(tag) + "_slot" + std::to_string(slot);
-                thunks.RegisterThunkAndGetId(
-                    "hle_com.dll", sym, [tag, slot, v28_count, v21_count](ThunkCallContext& tc) {
-                        const bool is_v28 = (std::strcmp(tag, "ICoreUI") == 0 && slot == 28);
-                        const bool is_v21 = (std::strcmp(tag, "ICoreUI") == 0 && slot == 21);
-                        const uint32_t c28 = is_v28 ? ++(*v28_count) : 0;
-                        const uint32_t c21 = is_v21 ? ++(*v21_count) : 0;
-                        const bool log_it = (!is_v28 || c28 <= 5) && (!is_v21 || c21 <= 5);
-                        if (log_it) {
-                            std::ostringstream oss;
-                            oss << "[HLE-COM] " << tag << "::vtable[" << slot << "]("
-                                << "this=0x" << std::hex << tc.ReadArgU32(0)
-                                << ", a1=0x" << tc.ReadArgU32(1)
-                                << ", a2=0x" << tc.ReadArgU32(2)
-                                << ", a3=0x" << tc.ReadArgU32(3)
-                                << ", lr=0x" << tc.Cpu().Lr() << ")";
-                            Logger::Instance().Log(LogTag::THUNK, oss.str());
-                            std::fprintf(stderr, "  %s\n", oss.str().c_str());
-                        }
-                        if (is_v21) {
-                            // UIXn.dll+0x10a00 passes an out-pointer in arg4 ([sp]) and writes
-                            // fields at +0x00, +0x04, +0x08, +0x0C of the returned struct.
-                            const GuestAddr out_ptr = tc.ReadArgU32(4);
-                            if (out_ptr != 0) {
-                                constexpr GuestAddr kTaskBuf = 0x7FD0E000u;
-                                tc.Arena().WriteValue(out_ptr, kTaskBuf);
-                            }
-                            tc.SetReturnU32(0);
-                        } else if (is_v28) {
-                            // SpContextRun calls ICoreUI::vtable[28] as the main UI message pump.
-                            if (c28 >= 5) {
-                                tc.SetReturnU32(0x80004004u); // E_ABORT: end probe loop cleanly
-                            } else {
-                                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                                tc.SetReturnU32(0);
-                            }
-                        } else if (slot == 1) {
-                            tc.SetReturnU32(2); // AddRef
-                        } else if (slot == 2) {
-                            tc.SetReturnU32(1); // Release
-                        } else if (slot == 0) {
-                            tc.SetReturnU32(0x80004002u); // QueryInterface -> E_NOINTERFACE
-                        } else {
-                            tc.SetReturnU32(0); // S_OK
-                        }
-                    });
-                const GuestAddr stub = thunks.GetOrCreateStub("hle_com.dll", sym);
-                arena.WriteValue(vtbl_va + slot * 4u, stub);
-            }
-            return obj_va;
-        };
-
-        auto& hle = kernel.HlePatcher();
-
-        hle.RegisterExportHook("CoreMessaging.dll", "CoreUICreate", [&kernel, make_fake_com_obj](ThunkCallContext& tc) {
-            const uint32_t r0 = tc.ReadArgU32(0);
-            const uint32_t r1 = tc.ReadArgU32(1);
-            const uint32_t r2 = tc.ReadArgU32(2);
-            const uint32_t r3 = tc.ReadArgU32(3);
-            const GuestAddr fake = make_fake_com_obj("ICoreUI", 32);
-            if (r0 != 0) {
-                tc.Arena().WriteValue(r0, fake);
-            }
-            std::ostringstream oss;
-            oss << "[HLE] CoreMessaging.dll!CoreUICreate("
-                << "out=0x" << std::hex << r0
-                << ", a1=0x" << r1 << ", a2=0x" << r2 << ", a3=0x" << r3
-                << ", lr=" << kernel.SymbolizeAddress(tc.Cpu().Lr())
-                << ") -> fake=0x" << fake << " (S_OK)";
-            Logger::Instance().Log(LogTag::THUNK, oss.str());
-            std::fprintf(stderr, "  %s\n", oss.str().c_str());
-            tc.SetReturnU32(0); // S_OK
-        });
-
-        hle.RegisterExportHook("CoreMessaging.dll", "CoreUICreateClientWindowIDManager", [&kernel, make_fake_com_obj](ThunkCallContext& tc) {
-            const uint32_t r0 = tc.ReadArgU32(0);
-            const GuestAddr fake = make_fake_com_obj("IWindowIDMgr", 16);
-            if (r0 != 0) {
-                tc.Arena().WriteValue(r0, fake);
-            }
-            std::ostringstream oss;
-            oss << "[HLE] CoreMessaging.dll!CoreUICreateClientWindowIDManager(out=0x"
-                << std::hex << r0 << ", lr=" << kernel.SymbolizeAddress(tc.Cpu().Lr())
-                << ") -> fake=0x" << fake << " (S_OK)";
-            Logger::Instance().Log(LogTag::THUNK, oss.str());
-            std::fprintf(stderr, "  %s\n", oss.str().c_str());
-            tc.SetReturnU32(0);
-        });
-
-        for (const char* comp_fn : {"CoreUIClientCreate", "CoreUIFactoryCreate", "CoreUIServerCreate"}) {
-            hle.RegisterExportHook("CoreUIComponents.dll", comp_fn, [&kernel, make_fake_com_obj, comp_fn](ThunkCallContext& tc) {
-                const uint32_t r0 = tc.ReadArgU32(0);
-                const GuestAddr fake = make_fake_com_obj(comp_fn, 32);
-                if (r0 != 0) {
-                    tc.Arena().WriteValue(r0, fake);
-                }
-                std::ostringstream oss;
-                oss << "[HLE] CoreUIComponents.dll!" << comp_fn << "(out=0x"
-                    << std::hex << r0 << ", a1=0x" << tc.ReadArgU32(1)
-                    << ", lr=" << kernel.SymbolizeAddress(tc.Cpu().Lr())
-                    << ") -> fake=0x" << fake << " (S_OK)";
-                Logger::Instance().Log(LogTag::THUNK, oss.str());
-                std::fprintf(stderr, "  %s\n", oss.str().c_str());
-                tc.SetReturnU32(0);
-            });
+    // Phase 5B: Reusable CoreUiHle module ONLY for StartHost.exe (sihost remains untouched)
+    CoreUiHle coreui_hle;
+    const bool use_coreui_hle = (label == "starthost");
+    if (use_coreui_hle) {
+        if (!coreui_hle.Install(kernel, arena, thunks)) {
+            std::cerr << "CoreUiHle::Install failed\n";
+            return result;
         }
-
-        hle.RegisterExportHook("dwmmobile.dll", "InitializeBridgedDWM", [&kernel](ThunkCallContext& tc) {
-            std::ostringstream oss;
-            oss << "[HLE] dwmmobile.dll!InitializeBridgedDWM("
-                << "a0=0x" << std::hex << tc.ReadArgU32(0)
-                << ", a1=0x" << tc.ReadArgU32(1)
-                << ", a2=0x" << tc.ReadArgU32(2)
-                << ", a3=0x" << tc.ReadArgU32(3)
-                << ", lr=" << kernel.SymbolizeAddress(tc.Cpu().Lr()) << ") -> S_OK";
-            Logger::Instance().Log(LogTag::THUNK, oss.str());
-            std::fprintf(stderr, "  %s\n", oss.str().c_str());
-            tc.SetReturnU32(0);
-        });
-
-        hle.RegisterExportHook("dxgi.dll", "CreateDXGIFactory1", [&kernel, make_fake_com_obj](ThunkCallContext& tc) {
-            const GuestAddr riid_ptr = tc.ReadArgU32(0);
-            const GuestAddr pp_factory = tc.ReadArgU32(1);
-            const GuestAddr fake = make_fake_com_obj("IDXGIFactory1", 20);
-            if (pp_factory != 0) tc.Arena().WriteValue(pp_factory, fake);
-            std::ostringstream oss;
-            oss << "[HLE] dxgi.dll!CreateDXGIFactory1(riid=0x" << std::hex << riid_ptr
-                << ", ppFactory=0x" << pp_factory
-                << ", lr=" << kernel.SymbolizeAddress(tc.Cpu().Lr())
-                << ") -> fake=0x" << fake << " (S_OK)";
-            Logger::Instance().Log(LogTag::THUNK, oss.str());
-            std::fprintf(stderr, "  %s\n", oss.str().c_str());
-            tc.SetReturnU32(0);
-        });
-
-        hle.RegisterExportHook("d3d11.dll", "D3D11CreateDevice", [&kernel, make_fake_com_obj](ThunkCallContext& tc) {
-            const uint32_t adapter = tc.ReadArgU32(0);
-            const uint32_t driver_type = tc.ReadArgU32(1);
-            const uint32_t software = tc.ReadArgU32(2);
-            const uint32_t flags = tc.ReadArgU32(3);
-            const uint32_t fl_ptr = tc.ReadArgU32(4);
-            const uint32_t fl_count = tc.ReadArgU32(5);
-            const uint32_t sdk_ver = tc.ReadArgU32(6);
-            const uint32_t pp_dev = tc.ReadArgU32(7);
-            const uint32_t p_fl = tc.ReadArgU32(8);
-            const uint32_t pp_ctx = tc.ReadArgU32(9);
-            std::ostringstream oss;
-            oss << "[HLE] d3d11.dll!D3D11CreateDevice(adapter=0x" << std::hex << adapter
-                << ", driverType=" << std::dec << driver_type
-                << ", sw=0x" << std::hex << software
-                << ", flags=0x" << flags
-                << ", sdkVer=" << std::dec << sdk_ver
-                << ", flCount=" << fl_count;
-            if (fl_ptr != 0 && fl_count > 0 && fl_count <= 16) {
-                oss << " levels=[";
-                for (uint32_t i = 0; i < fl_count; ++i) {
-                    uint32_t fl = 0;
-                    tc.Arena().ReadValue(fl_ptr + i * 4u, fl);
-                    if (i) oss << ",";
-                    oss << "0x" << std::hex << fl;
-                }
-                oss << "]";
-            }
-            const GuestAddr fake_dev = make_fake_com_obj("ID3D11Device", 48);
-            const GuestAddr fake_ctx = make_fake_com_obj("ID3D11DeviceContext", 64);
-            if (pp_dev != 0) tc.Arena().WriteValue(pp_dev, fake_dev);
-            if (pp_ctx != 0) tc.Arena().WriteValue(pp_ctx, fake_ctx);
-            if (p_fl != 0) tc.Arena().WriteValue(p_fl, 0xB000u); // D3D_FEATURE_LEVEL_11_0
-            oss << ", lr=" << kernel.SymbolizeAddress(tc.Cpu().Lr()) << ") -> S_OK";
-            Logger::Instance().Log(LogTag::THUNK, oss.str());
-            std::fprintf(stderr, "  %s\n", oss.str().c_str());
-            tc.SetReturnU32(0);
-        });
-
-        hle.RegisterExportHook("d3d11.dll", "D3D11CreateDeviceAndSwapChain", [&kernel, make_fake_com_obj](ThunkCallContext& tc) {
-            const uint32_t adapter = tc.ReadArgU32(0);
-            const uint32_t driver_type = tc.ReadArgU32(1);
-            const uint32_t flags = tc.ReadArgU32(3);
-            const uint32_t fl_ptr = tc.ReadArgU32(4);
-            const uint32_t fl_count = tc.ReadArgU32(5);
-            const uint32_t sdk_ver = tc.ReadArgU32(6);
-            const uint32_t sc_desc_ptr = tc.ReadArgU32(7);
-            const uint32_t pp_sc = tc.ReadArgU32(8);
-            const uint32_t pp_dev = tc.ReadArgU32(9);
-            const uint32_t p_fl = tc.ReadArgU32(10);
-            const uint32_t pp_ctx = tc.ReadArgU32(11);
-            std::ostringstream oss;
-            oss << "[HLE] d3d11.dll!D3D11CreateDeviceAndSwapChain(adapter=0x" << std::hex << adapter
-                << ", driverType=" << std::dec << driver_type
-                << ", flags=0x" << std::hex << flags
-                << ", sdkVer=" << std::dec << sdk_ver
-                << ", flCount=" << fl_count;
-            if (fl_ptr != 0 && fl_count > 0 && fl_count <= 16) {
-                oss << " levels=[";
-                for (uint32_t i = 0; i < fl_count; ++i) {
-                    uint32_t fl = 0;
-                    tc.Arena().ReadValue(fl_ptr + i * 4u, fl);
-                    if (i) oss << ",";
-                    oss << "0x" << std::hex << fl;
-                }
-                oss << "]";
-            }
-            if (sc_desc_ptr != 0) {
-                uint32_t w = 0, h = 0, fmt = 0, usage = 0, buf_cnt = 0, hwnd = 0, windowed = 0;
-                tc.Arena().ReadValue(sc_desc_ptr + 0x00, w);
-                tc.Arena().ReadValue(sc_desc_ptr + 0x04, h);
-                tc.Arena().ReadValue(sc_desc_ptr + 0x10, fmt);
-                tc.Arena().ReadValue(sc_desc_ptr + 0x24, usage);
-                tc.Arena().ReadValue(sc_desc_ptr + 0x28, buf_cnt);
-                tc.Arena().ReadValue(sc_desc_ptr + 0x2C, hwnd);
-                tc.Arena().ReadValue(sc_desc_ptr + 0x30, windowed);
-                oss << " swapChain={w=" << std::dec << w << ", h=" << h
-                    << ", fmt=" << fmt << ", usage=0x" << std::hex << usage
-                    << ", bufCnt=" << std::dec << buf_cnt
-                    << ", hwnd=0x" << std::hex << hwnd
-                    << ", windowed=" << std::dec << windowed << "}";
-            }
-            const GuestAddr fake_sc = make_fake_com_obj("IDXGISwapChain", 20);
-            const GuestAddr fake_dev = make_fake_com_obj("ID3D11Device", 48);
-            const GuestAddr fake_ctx = make_fake_com_obj("ID3D11DeviceContext", 64);
-            if (pp_sc != 0) tc.Arena().WriteValue(pp_sc, fake_sc);
-            if (pp_dev != 0) tc.Arena().WriteValue(pp_dev, fake_dev);
-            if (pp_ctx != 0) tc.Arena().WriteValue(pp_ctx, fake_ctx);
-            if (p_fl != 0) tc.Arena().WriteValue(p_fl, 0xB000u);
-            oss << ", lr=" << kernel.SymbolizeAddress(tc.Cpu().Lr()) << ") -> S_OK";
-            Logger::Instance().Log(LogTag::THUNK, oss.str());
-            std::fprintf(stderr, "  %s\n", oss.str().c_str());
-            tc.SetReturnU32(0);
-        });
     }
 
     std::string err;
@@ -441,6 +205,9 @@ ProbeResult RunShellBinaryProbe(const std::string& label,
         while (!done.load(std::memory_order_acquire)) {
             if (std::chrono::steady_clock::now() >= deadline) {
                 timed_out.store(true, std::memory_order_release);
+                if (use_coreui_hle) {
+                    coreui_hle.RequestStop();
+                }
                 kernel.RequestStopAll();
                 break;
             }
@@ -449,6 +216,9 @@ ProbeResult RunShellBinaryProbe(const std::string& label,
     });
 
     const bool ok = kernel.ExecuteLdrInitializeThunk(ntdll_mod, exe_mod.base, exe_mod.entry_point, 100000000ULL);
+    if (use_coreui_hle) {
+        coreui_hle.RequestStop();
+    }
     done.store(true, std::memory_order_release);
     if (watchdog.joinable()) watchdog.join();
 
@@ -559,6 +329,19 @@ ProbeResult RunShellBinaryProbe(const std::string& label,
     std::cout << "\n--- OutputDebugString Messages [" << std::dec << diag.debug_strings.size() << "] ---\n";
     for (const auto& ds : diag.debug_strings) {
         std::cout << "  " << ds << "\n";
+    }
+
+    if (use_coreui_hle) {
+        const auto st = coreui_hle.GetStats();
+        std::cout << "\n--- CoreUiHle Stats ---\n"
+                  << "  ICoreUI instances : " << st.coreui_instances << "\n"
+                  << "  Handlers reg      : " << st.handlers_registered << "\n"
+                  << "  Msgs enqueued     : " << st.messages_enqueued << "\n"
+                  << "  Msgs dispatched   : " << st.messages_dispatched << "\n"
+                  << "  vtable[28] enters : " << st.v28_iterations << "\n"
+                  << "  dwmmobile calls   : " << st.dwm_calls << "\n"
+                  << "  dxgi calls        : " << st.dxgi_calls << "\n"
+                  << "  d3d11 calls       : " << st.d3d11_calls << "\n";
     }
 
     Logger::Instance().Flush();

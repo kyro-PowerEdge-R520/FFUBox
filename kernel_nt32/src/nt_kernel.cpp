@@ -620,6 +620,23 @@ bool Nt32Kernel::Initialize(const std::string& profile_name,
     write_shared_ustr(0x000, 0x2000, "C:\\Windows");
     write_shared_ustr(0x008, 0x2100, "C:\\Windows\\System32");
 
+    // Populate BASE_STATIC_SERVER_DATA.SysInfo (SYSTEM_BASIC_INFORMATION at +0x124)
+    // so GlobalMemoryStatusEx (KERNELBASE.dll+0xbfe3e) gets PageSize=4096 instead of dividing by zero.
+    const uint32_t sys_basic[11] = {
+        0u,          // +0x124: Reserved
+        156250u,     // +0x128: TimerResolution (15.625ms in 100ns units)
+        4096u,       // +0x12C: PageSize
+        0x80000u,    // +0x130: NumberOfPhysicalPages (2 GB)
+        1u,          // +0x134: LowestPhysicalPageNumber
+        0x80000u,    // +0x138: HighestPhysicalPageNumber
+        0x10000u,    // +0x13C: AllocationGranularity
+        0x10000u,    // +0x140: MinimumUserModeAddress
+        0x7FFEFFFFu, // +0x144: MaximumUserModeAddress
+        0xFu,        // +0x148: ActiveProcessorsAffinityMask
+        4u,          // +0x14C: NumberOfProcessors
+    };
+    arena_.WriteDirect(kSharedSectionBase + 0x124u, sys_basic, sizeof(sys_basic));
+
     // 5. Map & populate PEB at 0x7FFDF000
     arena_.ReserveAndCommit(kPebBase, kGuestPageSize, kPageRead | kPageWrite);
     Peb32 peb{};
@@ -964,6 +981,115 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             arena.WriteValue(old_prot_addr, old_win);
         }
         return st;
+    });
+
+    RegisterSyscall("NtReadVirtualMemory", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const uint32_t proc_handle = ReadSyscallArg(ctx, 0);
+        const GuestAddr base_addr = ReadSyscallArg(ctx, 1);
+        const GuestAddr buf_addr = ReadSyscallArg(ctx, 2);
+        const uint32_t buf_size = ReadSyscallArg(ctx, 3);
+        const GuestAddr bytes_read_ptr = ReadSyscallArg(ctx, 4);
+        if (proc_handle != 0xFFFFFFFFu && proc_handle != 0) {
+            return STATUS_INVALID_HANDLE;
+        }
+        if (buf_size == 0) {
+            if (bytes_read_ptr != 0) arena.WriteValue(bytes_read_ptr, 0u);
+            return STATUS_SUCCESS;
+        }
+        std::vector<uint8_t> tmp(buf_size, 0);
+        const NtStatus st = arena.Read(base_addr, tmp.data(), buf_size);
+        if (st != STATUS_SUCCESS) {
+            if (bytes_read_ptr != 0) arena.WriteValue(bytes_read_ptr, 0u);
+            return 0x8000000Du; // STATUS_PARTIAL_COPY
+        }
+        if (arena.Write(buf_addr, tmp.data(), buf_size) != STATUS_SUCCESS) {
+            return STATUS_ACCESS_VIOLATION;
+        }
+        if (bytes_read_ptr != 0) {
+            arena.WriteValue(bytes_read_ptr, buf_size);
+        }
+        return STATUS_SUCCESS;
+    });
+
+    auto add_atom_impl = [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const GuestAddr name_ptr = ReadSyscallArg(ctx, 0);
+        const uint32_t length_bytes = ReadSyscallArg(ctx, 1);
+        const GuestAddr atom_out = ReadSyscallArg(ctx, 2);
+        if (name_ptr == 0 || length_bytes == 0 || length_bytes > 512) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        const uint32_t chars = length_bytes / 2u;
+        std::vector<uint16_t> wbuf(chars, 0);
+        if (arena.Read(name_ptr, wbuf.data(), chars * 2u) != STATUS_SUCCESS) {
+            return STATUS_ACCESS_VIOLATION;
+        }
+        std::string key;
+        key.reserve(chars);
+        for (uint16_t ch : wbuf) {
+            if (ch == 0) break;
+            key.push_back(static_cast<char>(ch < 128 ? std::tolower(ch) : '?'));
+        }
+        uint16_t atom = 0;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            auto it = atoms_.find(key);
+            if (it != atoms_.end()) {
+                atom = it->second;
+            } else {
+                atom = next_atom_++;
+                if (next_atom_ == 0) next_atom_ = 0xC000u;
+                atoms_[key] = atom;
+            }
+        }
+        if (atom_out != 0) {
+            arena.WriteValue(atom_out, atom);
+        }
+        if (trace_syscalls_) {
+            std::ostringstream oss;
+            oss << "  NtAddAtomEx(\"" << key << "\") -> 0x" << std::hex << atom;
+            Logger::Instance().Log(LogTag::SYSCALL, oss.str());
+        }
+        return STATUS_SUCCESS;
+    };
+    RegisterSyscall("NtAddAtomEx", add_atom_impl);
+    RegisterSyscall("NtAddAtom", add_atom_impl);
+
+    RegisterSyscall("NtQueryWnfStateData", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const GuestAddr change_stamp_ptr = ReadSyscallArg(ctx, 3);
+        const GuestAddr buffer_size_ptr = ReadSyscallArg(ctx, 5);
+        if (change_stamp_ptr != 0) arena.WriteValue(change_stamp_ptr, 0u);
+        if (buffer_size_ptr != 0) arena.WriteValue(buffer_size_ptr, 0u);
+        return STATUS_SUCCESS;
+    });
+
+    RegisterSyscall("NtWaitForAlertByThreadId", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const GuestAddr timeout_ptr = ReadSyscallArg(ctx, 1);
+        bool infinite = false;
+        bool immediate = false;
+        std::chrono::steady_clock::time_point deadline;
+        if (!ComputeWaitDeadline(arena, timeout_ptr, infinite, immediate, deadline)) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (immediate) {
+            return STATUS_TIMEOUT;
+        }
+        std::unique_lock<std::mutex> lock(wait_mutex_);
+        if (terminated_.load(std::memory_order_acquire)) {
+            return STATUS_SUCCESS;
+        }
+        if (infinite) {
+            wait_cv_.wait_for(lock, std::chrono::milliseconds(50),
+                              [this]() { return terminated_.load(std::memory_order_acquire); });
+            return terminated_.load(std::memory_order_acquire) ? STATUS_SUCCESS : STATUS_TIMEOUT;
+        }
+        const bool woke = wait_cv_.wait_until(
+            lock, deadline, [this]() { return terminated_.load(std::memory_order_acquire); });
+        return woke ? STATUS_SUCCESS : STATUS_TIMEOUT;
+    });
+
+    RegisterSyscall("NtAlertThreadByThreadId", [this](CpuContext&, GuestArena&) -> NtStatus {
+        wait_cv_.notify_all();
+        return STATUS_SUCCESS;
     });
 
     RegisterSyscall("NtQueryVirtualMemory", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
