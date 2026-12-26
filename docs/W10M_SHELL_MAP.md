@@ -219,3 +219,60 @@ Count of Thumb-2 `SVC #1; BX LR` (`01 DF 70 47`) stubs detected in raw PE bytes:
    - `api-ms-win-dx-d3dkmt-l1-1-{0,1}.dll` (`D3DKMTCreateDCFromMemory`, `D3DKMTEscape`, `GdiEntry13`)
 3. **Present swap-chain / bridged DWM frames** onto an Android `SurfaceView` backed by Vulkan (`VK_KHR_android_surface`).
 
+## 9. Phase 4D Live Bring-Up: `0xd00001ad` Root Cause, `OutputDebugString`, & CoreMessaging/Graphics Seam
+
+### `OutputDebugString` Capture & New NT Syscalls (`Nt32Kernel`)
+- **`OutputDebugStringA/W` capture** (`kernel_nt32/src/nt_kernel.cpp`, `tests/test_w10m_shell.cpp`):
+  - Full `DBWIN_BUFFER` protocol at `0x7FCA0000` (4 KB RW): `NtOpenSection` + `NtMapViewOfSection` for `DBWIN_BUFFER`, `NtOpenEvent` for `DBWIN_BUFFER_READY` (pre-signaled manual-reset) and `DBWIN_DATA_READY`, and `NtSetEvent` hook reading the null-terminated message at `DBWIN_BUFFER + 4`.
+  - `NtRaiseException` fallback for `DBG_PRINTEXCEPTION_C` (`0x40010006`) and `DBG_PRINTEXCEPTION_WIDE_C` (`0x4001000A`).
+  - Captured messages are stored in `SyscallDiagnosticSummary::debug_strings`, logged as `[OutputDebugString] ...`, and printed under `--- OutputDebugString Messages [N] ---` in `test_w10m_shell`.
+- **Newly implemented NT syscalls**:
+  - `NtQueryDebugFilterState` (`SSN=0x012D`) -> returns `0` (disabled).
+  - `NtQueryInformationJobObject` (`SSN=0x0134`) -> zero-fills output buffer, sets `ReturnLength`, returns `STATUS_SUCCESS`.
+  - `NtUnmapViewOfSectionEx` (`SSN=0x01B2`) -> returns `STATUS_SUCCESS`.
+  - `NtQueryObject` (`SSN=0x0010`) -> zero-fills output buffer (`ReturnLength=2` for `ObjectHandleFlagInformation`, class `4`), returns `STATUS_SUCCESS`.
+  - `NtSetInformationObject` (`SSN=0x005C`) -> returns `STATUS_SUCCESS`.
+  - `NtQuerySystemInformation(class=1, SystemProcessorInformation)` -> ARM (`arch=5`, `level=7`, `max_procs=4`).
+- **ALPC fix**: `NtAlpcConnectPort` no longer writes CSR `PORT_VIEW` fields into `PortAttributes`/`Flags` on non-CSR ALPC ports.
+
+### Exact Root Cause of `0xd00001ad` (Resolved)
+- Captured live `OutputDebugString`:
+  ```text
+  Cn::Process::NotifyOutOfMemory().
+  ```
+- Preceding failure logged by `NtAllocateVirtualMemory`:
+  ```text
+  NtAllocateVirtualMemory RESERVE FAILED: req_base=0x0 size=0xff800000 type=0x2000 prot=0x1 st=0xc0000017 caller=KERNELBASE.dll+0xb8420
+  stack: CoreMessaging.dll+0x2d80 <- CoreMessaging.dll+0x2926 <- ... <- UIXRender.dll+0x53b4e
+  ```
+- **Bug**: In `NtQuerySystemInformation(class=0, SystemBasicInformation)`, `MinimumUserModeAddress` and `MaximumUserModeAddress` were written at offsets `+20`/`+24` instead of `+28`/`+32`, leaving `AllocationGranularity` (`+24`) set to `0x7FFEFFFF` instead of `0x10000`.
+- `CoreMessaging.dll+0x2d7a` computed `dwSize = AllocationGranularity << 7` (`0x7FFEFFFF << 7` rounded up to `0xFF800000`), causing `VirtualAlloc(NULL, 0xFF800000, MEM_RESERVE, PAGE_NOACCESS)` to fail with `STATUS_NO_MEMORY` (`0xC0000017`), emitting `Cn::Process::NotifyOutOfMemory()`, and halting with `NtRaiseHardError(0xD00001AD)`.
+- **Fix**: Corrected the 44-byte 32-bit `SYSTEM_BASIC_INFORMATION` layout (`+0x04` `TimerResolution`, `+0x08` `PageSize`, `+0x0C` `NumberOfPhysicalPages`, `+0x10` `LowestPhysicalPageNumber`, `+0x14` `HighestPhysicalPageNumber`, `+0x18` `AllocationGranularity=0x10000`, `+0x1C` `MinimumUserModeAddress=0x10000`, `+0x20` `MaximumUserModeAddress=0x7FFEFFFF`, `+0x24` `ActiveProcessorsAffinityMask=0xF`, `+0x28` `NumberOfProcessors=4`).
+- **Result**: `0xd00001ad` and `NotifyOutOfMemory` are completely eliminated; `CoreMessaging.dll`'s 8 MB ring buffer reservation succeeds at `base=0x2aa0000 size=0x800000`.
+
+### Updated Live Probe Results (`test_w10m_shell`, `fastmem=true`)
+- **`sihost.exe`**: `terminated=yes`, `exit=0x0`, `syscalls=909`, `unimpl_nt=0`, `win32k=3`, `modules=40`
+- **`StartHost.exe`**: `terminated=yes`, `exit=0xd0000602`, `syscalls=1661`, **`unimpl_nt=0`**, `win32k=6`, `modules=80`, `threads=0`
+- **All 38 previously observed NT syscalls in both binaries now resolve with zero `UNIMPL` entries.**
+
+### Exact Live Graphics & CoreUI Handoff Point Observed
+Observed call sequence in `StartHost.exe` after `NtLdrInitializeThunk` and DLL initialization:
+1. `UIXRender.dll+0x53b4e` -> `CoreMessaging.dll!CoreUICreate` (`+0x5855`).
+2. `CoreMessaging.dll+0x2d7e` reserves its 8 MB internal ring buffer (`VirtualAlloc(NULL, 0x800000, MEM_RESERVE, PAGE_NOACCESS)` -> `0x2aa0000`).
+3. `CoreMessaging.dll` connects to the out-of-process broker ALPC port:
+   - `NtAlpcConnectPort("\BaseNamedObjects\CoreMessagingRegistrar")` -> handle `0x390`
+   - `NtQueryObject(0x390, ObjectHandleFlagInformation=4, len=2)` -> `STATUS_SUCCESS`
+   - `NtSetInformationObject(0x390, ObjectHandleFlagInformation=4, len=2)` -> `STATUS_SUCCESS`
+   - `NtAlpcSendWaitReceivePort(h=0x390, flags=0x20000, send=0xfff350, recv=0x10ca110, recv_len=1172)` (`send_words=[0x480030, 0, ..., 2, 0, 0x10000, 0, 8, 0]`, `CoreMessaging.dll+0xa132`).
+4. **Live broker boundary (before graphics device creation)**:
+   - Returning `STATUS_OBJECT_NAME_NOT_FOUND` on `\BaseNamedObjects\CoreMessagingRegistrar` causes `CoreMessaging.dll` to open/create the `CoreMessagingRegistrar_Started` event and block indefinitely in `NtWaitForSingleObject` (15s watchdog timeout).
+   - Returning a minimal synthesized `0x48`-byte `LPC_REPLY` (`PORT_MESSAGE32` with `TotalLength=0x48`, `DataLength=0x30`, `Type=2`, `chunk_count=1`, `payload_len=8`) passes `CoreMessaging.dll+0xa318` header validation, then enters `RemoteRegistrarClientConnect` deserialization (`CoreMessaging.dll+0xa818 -> +0x21d90 -> +0x1f21c`), which calls `CoreUIFailFast` (`CoreMessaging.dll+0x21db0`) -> `NtRaiseHardError(0xD0000602)` because no real `CoreMessagingRegistrar` RPC server is running.
+5. **Graphics DLLs not yet reached in live execution** (blocked upstream inside `CoreMessaging!CoreUICreate` before `UIXRender` loads them):
+   - Neither `d3d11.dll`, `dxgi.dll`, `D3DCompiler_47.dll`, `dwmmobile.dll`, nor `dcomp.dll` was loaded during this run.
+   - Static inspection of `UIXRender.dll` and `dwmmobile.dll` confirms `UIXRender.dll` references: `CoreUICreate`, `CoreUIClientCreate`, `CoreUICreateClientWindowIDManager`, `CoreUIFactoryCreate`, `CoreUICreateAnonymousStream`, `CreateDXGIFactory1`, `D3D11CreateDevice`, `D3D11CreateDeviceAndSwapChain`, `D3DCompile`, `D3DReflect`, and `InitializeBridgedDWM` (no `CreateSwapChainForComposition` string in `UIXRender.dll`). `dwmmobile.dll` exports `InitializeBridgedDWM`.
+
+### Recommended Phase 5 Interception Seam
+Because `StartHost.exe` hits the out-of-process `CoreMessagingRegistrar` RPC protocol (`RemoteRegistrarClient*` — 20+ operations) **before** `UIXRender.dll` ever touches `d3d11.dll` / `dxgi.dll` / `dwmmobile.dll`, Phase 5 has two concrete seams:
+1. **In-process CoreUI/UIX seam (recommended for fast first pixels)**: Implement an HLE shim for `CoreMessaging.dll` (`CoreUICreate`, `CoreUICreateClientWindowIDManager`) and `dwmmobile.dll!InitializeBridgedDWM` — or launch a real `CoreMessagingRegistrar` host process — so `UIXRender.dll` bypasses the ALPC broker wait and proceeds directly into `D3D11CreateDevice` / `D3D11CreateDeviceAndSwapChain` / `CreateDXGIFactory1`.
+2. **Graphics presentation seam (Vulkan + Android `SurfaceView`)**: Intercept `dxgi.dll!CreateDXGIFactory1` / `d3d11.dll!D3D11CreateDevice` / `D3D11CreateDeviceAndSwapChain` (and `dwmmobile.dll!InitializeBridgedDWM` if used instead of a direct DXGI swap chain) to back rendering with Vulkan (`VK_KHR_android_surface`) on Android `SurfaceView`.
+

@@ -309,6 +309,11 @@ ProbeResult RunShellBinaryProbe(const std::string& label,
         std::cout << "  " << p << "\n";
     }
 
+    std::cout << "\n--- OutputDebugString Messages [" << std::dec << diag.debug_strings.size() << "] ---\n";
+    for (const auto& ds : diag.debug_strings) {
+        std::cout << "  " << ds << "\n";
+    }
+
     Logger::Instance().Flush();
     std::filesystem::remove_all(overlay_dir, ec);
 
@@ -338,7 +343,7 @@ int main() {
     const std::string log_path = tmp_dir + "/ffubox_w10m_shell.log";
 
     const auto caps = DetectHostCapabilities();
-    std::cout << "=== FFUBox Phase 4C W10M 10586 Shell & Start Host Probe ===\n"
+    std::cout << "=== FFUBox Phase 4D W10M 10586 Shell & Start Host Probe ===\n"
               << "Host: " << caps.summary << "\n"
               << "Log : " << log_path << "\n";
 
@@ -381,7 +386,7 @@ int main() {
         return 1;
     }
 
-    std::cout << "\n=== Phase 4C Summary ===\n"
+    std::cout << "\n=== Phase 4D Summary ===\n"
               << "  sihost.exe    : terminated=" << (sihost_res.terminated ? "yes" : "no")
               << " exit=0x" << std::hex << sihost_res.exit_code << std::dec
               << " syscalls=" << sihost_res.total_syscalls

@@ -200,6 +200,7 @@ SyscallDiagnosticSummary Nt32Kernel::GetDiagnostics() const {
     s.unimpl_nt_syscalls = unimpl_nt_list_;
     s.win32k_syscalls = win32k_list_;
     s.missing_files = missing_files_;
+    s.debug_strings = debug_strings_;
     s.threads_created = threads_created_;
     s.total_syscalls = total_syscalls_;
     return s;
@@ -213,6 +214,7 @@ void Nt32Kernel::ResetDiagnostics() {
     win32k_index_.clear();
     missing_files_.clear();
     missing_files_seen_.clear();
+    debug_strings_.clear();
     threads_created_ = 0;
     total_syscalls_ = 0;
     last_unimpl_line_.clear();
@@ -229,6 +231,26 @@ void Nt32Kernel::RecordMissingFile(const std::string& nt_path) {
     const std::string key = ToLower(nt_path);
     if (missing_files_seen_.emplace(key, true).second) {
         missing_files_.push_back(nt_path);
+    }
+}
+
+void Nt32Kernel::RecordDebugString(const std::string& raw) {
+    std::string msg = raw;
+    const size_t nul = msg.find('\0');
+    if (nul != std::string::npos) {
+        msg.resize(nul);
+    }
+    while (!msg.empty() && (msg.back() == '\r' || msg.back() == '\n')) {
+        msg.pop_back();
+    }
+    if (msg.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        debug_strings_.push_back(msg);
+    }
+    Logger::Instance().Log(LogTag::SYSCALL, "[OutputDebugString] " + msg);
+    if (debug_string_cb_) {
+        debug_string_cb_(msg);
     }
 }
 
@@ -850,7 +872,15 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         if (alloc_type & MEM_RESERVE) {
             const uint32_t rsize = (size + (kNtAllocGranularity - 1u)) & ~(kNtAllocGranularity - 1u);
             st = arena.Reserve(base, rsize);
-            if (st != STATUS_SUCCESS) return st;
+            if (st != STATUS_SUCCESS) {
+                std::ostringstream oss;
+                oss << "  NtAllocateVirtualMemory RESERVE FAILED: req_base=0x" << std::hex << base
+                    << " size=0x" << rsize << " type=0x" << alloc_type
+                    << " prot=0x" << protect << " st=0x" << st
+                    << " caller=" << SymbolizeAddress(ctx.Lr());
+                Logger::Instance().Log(LogTag::SYSCALL, oss.str());
+                return st;
+            }
             size = rsize;
         }
         if ((alloc_type & MEM_COMMIT) || alloc_type == 0) {
@@ -858,7 +888,14 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             const uint32_t csize = static_cast<uint32_t>(
                 ((static_cast<uint64_t>(base) + size + kGuestPageMask) & ~static_cast<uint64_t>(kGuestPageMask)) - cbase);
             st = arena.Commit(cbase, csize, flags);
-            if (st != STATUS_SUCCESS) return st;
+            if (st != STATUS_SUCCESS) {
+                std::ostringstream oss;
+                oss << "  NtAllocateVirtualMemory COMMIT FAILED: req_base=0x" << std::hex << cbase
+                    << " size=0x" << csize << " type=0x" << alloc_type
+                    << " prot=0x" << protect << " st=0x" << st;
+                Logger::Instance().Log(LogTag::SYSCALL, oss.str());
+                return st;
+            }
             base = cbase;
             size = csize;
         }
@@ -1481,22 +1518,45 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             }
             return STATUS_SUCCESS;
         }
-        if (info_class == 0 && buf != 0 && len >= 44) { // SystemBasicInformation
+        if (info_class == 0 && buf != 0 && len >= 44) { // SystemBasicInformation (32-bit, 44 bytes)
             uint8_t sbi[44]{};
+            const uint32_t timer_res = 156250u;
             const uint32_t page_size = kGuestPageSize;
             const uint32_t num_pages = 0x00080000u;
-            const uint32_t min_va = 0x00010000u;
-            const uint32_t max_va = 0x7FFEFFFFu;
-            const uint32_t gran = kNtAllocGranularity;
-            std::memcpy(sbi + 8, &page_size, 4);
+            const uint32_t low_page  = 1u;
+            const uint32_t high_page = 0x00080000u;
+            const uint32_t gran      = kNtAllocGranularity;
+            const uint32_t min_va    = 0x00010000u;
+            const uint32_t max_va    = 0x7FFEFFFFu;
+            const uint32_t affinity  = 0x0Fu;
+            std::memcpy(sbi + 4,  &timer_res, 4);
+            std::memcpy(sbi + 8,  &page_size, 4);
             std::memcpy(sbi + 12, &num_pages, 4);
-            std::memcpy(sbi + 20, &min_va, 4);
-            std::memcpy(sbi + 24, &max_va, 4);
-            std::memcpy(sbi + 36, &gran, 4);
+            std::memcpy(sbi + 16, &low_page,  4);
+            std::memcpy(sbi + 20, &high_page, 4);
+            std::memcpy(sbi + 24, &gran,      4);
+            std::memcpy(sbi + 28, &min_va,    4);
+            std::memcpy(sbi + 32, &max_va,    4);
+            std::memcpy(sbi + 36, &affinity,  4);
             sbi[40] = 4; // NumberOfProcessors
             arena.Write(buf, sbi, sizeof(sbi));
             if (ret_len_ptr) {
                 const uint32_t rl = sizeof(sbi);
+                arena.WriteValue(ret_len_ptr, rl);
+            }
+            return STATUS_SUCCESS;
+        }
+        if (info_class == 1 && buf != 0 && len >= 12) { // SystemProcessorInformation (32-bit, 12 bytes)
+            uint8_t spi[12]{};
+            const uint16_t arch = 5u; // PROCESSOR_ARCHITECTURE_ARM
+            const uint16_t level = 7u;
+            const uint16_t max_procs = 4u;
+            std::memcpy(spi + 0, &arch, 2);
+            std::memcpy(spi + 2, &level, 2);
+            std::memcpy(spi + 6, &max_procs, 2);
+            arena.Write(buf, spi, sizeof(spi));
+            if (ret_len_ptr) {
+                const uint32_t rl = sizeof(spi);
                 arena.WriteValue(ret_len_ptr, rl);
             }
             return STATUS_SUCCESS;
@@ -1860,6 +1920,30 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         if (out_handle_ptr == 0) return STATUS_INVALID_PARAMETER;
         const std::string name = ToLower(ReadObjectAttributesName(obj_attr_ptr));
         if (name.empty()) return STATUS_OBJECT_NAME_NOT_FOUND;
+        auto ends_with = [](const std::string& s, const std::string& suffix) {
+            return s.size() >= suffix.size() &&
+                   s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+        };
+        if (name == "dbwin_buffer_ready" || ends_with(name, "\\dbwin_buffer_ready")) {
+            KernelHandleObject obj;
+            obj.kind = KernelHandleObject::Kind::Event;
+            obj.path_or_key = "DBWIN_BUFFER_READY";
+            obj.manual_reset = true;
+            obj.signaled = true;
+            const uint32_t h = AllocHandle(std::move(obj));
+            arena.WriteValue(out_handle_ptr, h);
+            return STATUS_SUCCESS;
+        }
+        if (name == "dbwin_data_ready" || ends_with(name, "\\dbwin_data_ready")) {
+            KernelHandleObject obj;
+            obj.kind = KernelHandleObject::Kind::Event;
+            obj.path_or_key = "DBWIN_DATA_READY";
+            obj.manual_reset = false;
+            obj.signaled = false;
+            const uint32_t h = AllocHandle(std::move(obj));
+            arena.WriteValue(out_handle_ptr, h);
+            return STATUS_SUCCESS;
+        }
         std::shared_ptr<KernelHandleObject> found;
         {
             std::lock_guard<std::mutex> lock(handles_mutex_);
@@ -1882,6 +1966,15 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         const GuestAddr prev_state_ptr = ReadSyscallArg(ctx, 1);
         auto obj = LookupHandle(h);
         if (!obj || obj->kind != KernelHandleObject::Kind::Event) return STATUS_INVALID_HANDLE;
+        if (obj->path_or_key == "DBWIN_DATA_READY" && dbwin_buffer_va_ != 0) {
+            char buf[4092]{};
+            if (arena.Read(dbwin_buffer_va_ + 4u, buf, sizeof(buf)) == STATUS_SUCCESS) {
+                const size_t n = strnlen(buf, sizeof(buf));
+                if (n > 0) {
+                    RecordDebugString(std::string(buf, n));
+                }
+            }
+        }
         uint32_t prev = 0;
         {
             std::lock_guard<std::mutex> lock(wait_mutex_);
@@ -1900,6 +1993,15 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         const GuestAddr prev_state_ptr = ReadSyscallArg(ctx, 1);
         auto obj = LookupHandle(h);
         if (!obj || obj->kind != KernelHandleObject::Kind::Event) return STATUS_INVALID_HANDLE;
+        if (obj->path_or_key == "DBWIN_DATA_READY" && dbwin_buffer_va_ != 0) {
+            char buf[4092]{};
+            if (arena.Read(dbwin_buffer_va_ + 4u, buf, sizeof(buf)) == STATUS_SUCCESS) {
+                const size_t n = strnlen(buf, sizeof(buf));
+                if (n > 0) {
+                    RecordDebugString(std::string(buf, n));
+                }
+            }
+        }
         uint32_t prev = 0;
         {
             std::lock_guard<std::mutex> lock(wait_mutex_);
@@ -1926,6 +2028,15 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         const GuestAddr prev_state_ptr = ReadSyscallArg(ctx, 1);
         auto obj = LookupHandle(h);
         if (!obj || obj->kind != KernelHandleObject::Kind::Event) return STATUS_INVALID_HANDLE;
+        if (obj->path_or_key == "DBWIN_DATA_READY" && dbwin_buffer_va_ != 0) {
+            char buf[4092]{};
+            if (arena.Read(dbwin_buffer_va_ + 4u, buf, sizeof(buf)) == STATUS_SUCCESS) {
+                const size_t n = strnlen(buf, sizeof(buf));
+                if (n > 0) {
+                    RecordDebugString(std::string(buf, n));
+                }
+            }
+        }
         uint32_t prev = 0;
         {
             std::lock_guard<std::mutex> lock(wait_mutex_);
@@ -2377,16 +2488,23 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             return (relocated || target_base != nt.OptionalHeader.ImageBase) ? 0x40000003u : STATUS_SUCCESS;
         }
 
-        // Data section fallback (including \Windows\SharedSection)
+        // Data section fallback (including \Windows\SharedSection and DBWIN_BUFFER)
+        constexpr GuestAddr kDbwinBufferBase = 0x7FCA0000u;
+        const bool is_dbwin = (sec->path_or_key == "DBWIN_BUFFER");
         const uint32_t sz = sec->file_bytes.empty()
                                 ? kGuestPageSize
                                 : static_cast<uint32_t>((sec->file_bytes.size() + kGuestPageMask) & ~kGuestPageMask);
         GuestAddr base = req_base;
-        if (ToLower(sec->path_or_key) == "\\windows\\sharedsection" && base == 0) {
+        if (is_dbwin && base == 0) {
+            base = kDbwinBufferBase;
+        } else if (ToLower(sec->path_or_key) == "\\windows\\sharedsection" && base == 0) {
             base = kSharedSectionBase;
         }
         if (arena.ReserveAndCommit(base, sz, kPageRead | kPageWrite) != STATUS_SUCCESS) {
             return STATUS_NO_MEMORY;
+        }
+        if (is_dbwin) {
+            dbwin_buffer_va_ = base;
         }
         if (!sec->file_bytes.empty()) {
             arena.WriteDirect(base, sec->file_bytes.data(), static_cast<uint32_t>(sec->file_bytes.size()));
@@ -2408,11 +2526,32 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         return STATUS_SUCCESS;
     });
 
+    RegisterSyscall("NtUnmapViewOfSectionEx", [](CpuContext&, GuestArena&) -> NtStatus {
+        return STATUS_SUCCESS;
+    });
+
     RegisterSyscall("NtOpenSection", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
         const GuestAddr out_handle_ptr = ReadSyscallArg(ctx, 0);
         const GuestAddr obj_attr_ptr = ReadSyscallArg(ctx, 2);
         const std::string name = ReadObjectAttributesName(obj_attr_ptr);
-        if (ToLower(name) == "\\windows\\sharedsection" && out_handle_ptr != 0) {
+        const std::string name_lc = ToLower(name);
+        auto ends_with = [](const std::string& s, const std::string& suffix) {
+            return s.size() >= suffix.size() &&
+                   s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+        };
+        if ((name_lc == "dbwin_buffer" || ends_with(name_lc, "\\dbwin_buffer")) && out_handle_ptr != 0) {
+            KernelHandleObject sec;
+            sec.kind = KernelHandleObject::Kind::Section;
+            sec.section_is_image = false;
+            sec.path_or_key = "DBWIN_BUFFER";
+            sec.file_bytes.assign(kGuestPageSize, 0);
+            const uint32_t h = AllocHandle(std::move(sec));
+            arena.WriteValue(out_handle_ptr, h);
+            Logger::Instance().Log(LogTag::SYSCALL,
+                "  NtOpenSection name=\"" + name + "\" -> DBWIN_BUFFER handle=0x" + std::to_string(h));
+            return STATUS_SUCCESS;
+        }
+        if (name_lc == "\\windows\\sharedsection" && out_handle_ptr != 0) {
             // 64KB synthetic BASE_STATIC_SERVER_DATA / \Windows\SharedSection
             KernelHandleObject sec;
             sec.kind = KernelHandleObject::Kind::Section;
@@ -2656,56 +2795,62 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
     auto connect_port_stub = [this](CpuContext& ctx, GuestArena& arena, const char* api_name) -> NtStatus {
         const GuestAddr out_handle_ptr = ReadSyscallArg(ctx, 0);
         const GuestAddr port_name_ptr  = ReadSyscallArg(ctx, 1);
-        const GuestAddr client_view_ptr = ReadSyscallArg(ctx, 3);
-        const GuestAddr server_view_ptr = ReadSyscallArg(ctx, 4);
+        const GuestAddr arg3 = ReadSyscallArg(ctx, 3);
+        const GuestAddr arg4 = ReadSyscallArg(ctx, 4);
         const std::string port_name = ReadUnicodeString(port_name_ptr);
         if (out_handle_ptr == 0) return STATUS_INVALID_PARAMETER;
+        const bool is_alpc = (std::strcmp(api_name, "NtAlpcConnectPort") == 0);
+        const bool is_csr_port = (ToLower(port_name).find("apiport") != std::string::npos ||
+                                  ToLower(port_name).find("csrss") != std::string::npos);
         KernelHandleObject obj;
         obj.kind = KernelHandleObject::Kind::Port;
         obj.path_or_key = port_name;
         const uint32_t h = AllocHandle(std::move(obj));
         arena.WriteValue(out_handle_ptr, h);
 
-        // If ClientView (PORT_VIEW) was supplied, give it a dedicated 64KB CSR heap page
-        // (do NOT alias kSharedSectionBase, or RtlCreateHeap will clobber BASE_STATIC_SERVER_DATA).
-        if (client_view_ptr != 0) {
-            constexpr GuestAddr kCsrClientViewBase = 0x7FC90000u;
-            uint32_t view_size = 0x10000u;
-            arena.ReadValue(client_view_ptr + 12, view_size);
-            if (view_size == 0) view_size = 0x10000u;
-            const uint32_t align_sz = (view_size + kGuestPageMask) & ~kGuestPageMask;
-            arena.ReserveAndCommit(kCsrClientViewBase, align_sz, kPageRead | kPageWrite);
-            arena.WriteValue(client_view_ptr + 16, kCsrClientViewBase);
-            arena.WriteValue(client_view_ptr + 20, kCsrClientViewBase);
-        }
-        if (server_view_ptr != 0) {
-            arena.WriteValue(server_view_ptr + 4, 0x10000u);
-            arena.WriteValue(server_view_ptr + 8, kSharedSectionBase);
-        }
-        // Populate CSR_API_CONNECTINFO if passed (arg 6 = ConnectionInformation)
-        const GuestAddr conn_info_ptr = ReadSyscallArg(ctx, 6);
-        if (conn_info_ptr != 0) {
-            const uint32_t conn_len = ReadSyscallArg(ctx, 7);
-            uint32_t len_val = 0;
-            if (conn_len != 0) arena.ReadValue(conn_len, len_val);
-            uint32_t words[7]{};
-            arena.Read(conn_info_ptr, words, sizeof(words));
-            std::ostringstream ci;
-            ci << "  " << api_name << " ClientView=0x" << std::hex << client_view_ptr
-               << " ServerView=0x" << server_view_ptr
-               << " ConnInfo=0x" << conn_info_ptr << " (len=" << std::dec << len_val << ") in=["
-               << std::hex << words[0] << "," << words[1] << "," << words[2] << ","
-               << words[3] << "," << words[4] << "," << words[5] << "," << words[6] << "]";
-            Logger::Instance().Log(LogTag::ALPC, ci.str());
-            // Set ConnInfo[0] = SharedSectionBase and ConnInfo[1] = ReadOnlyStaticServerData
-            const uint32_t out_base = kSharedSectionBase;
-            const uint32_t out_srv  = kSharedSectionBase + 0x1000u;
-            arena.WriteValue(conn_info_ptr + 0, out_base);
-            arena.WriteValue(conn_info_ptr + 4, out_srv);
+        if (!is_alpc || is_csr_port) {
+            // If ClientView (PORT_VIEW) was supplied, give it a dedicated 64KB CSR heap page
+            // (do NOT alias kSharedSectionBase, or RtlCreateHeap will clobber BASE_STATIC_SERVER_DATA).
+            if (arg3 != 0) {
+                constexpr GuestAddr kCsrClientViewBase = 0x7FC90000u;
+                uint32_t view_size = 0x10000u;
+                arena.ReadValue(arg3 + 12, view_size);
+                if (view_size == 0) view_size = 0x10000u;
+                const uint32_t align_sz = (view_size + kGuestPageMask) & ~kGuestPageMask;
+                arena.ReserveAndCommit(kCsrClientViewBase, align_sz, kPageRead | kPageWrite);
+                arena.WriteValue(arg3 + 16, kCsrClientViewBase);
+                arena.WriteValue(arg3 + 20, kCsrClientViewBase);
+            }
+            if (arg4 != 0 && !is_alpc) {
+                arena.WriteValue(arg4 + 4, 0x10000u);
+                arena.WriteValue(arg4 + 8, kSharedSectionBase);
+            }
+            // Populate CSR_API_CONNECTINFO if passed (arg 6 = ConnectionInformation)
+            const GuestAddr conn_info_ptr = ReadSyscallArg(ctx, 6);
+            if (conn_info_ptr != 0) {
+                const uint32_t conn_len = ReadSyscallArg(ctx, 7);
+                uint32_t len_val = 0;
+                if (conn_len != 0) arena.ReadValue(conn_len, len_val);
+                uint32_t words[7]{};
+                arena.Read(conn_info_ptr, words, sizeof(words));
+                std::ostringstream ci;
+                ci << "  " << api_name << " ClientView=0x" << std::hex << arg3
+                   << " ServerView=0x" << arg4
+                   << " ConnInfo=0x" << conn_info_ptr << " (len=" << std::dec << len_val << ") in=["
+                   << std::hex << words[0] << "," << words[1] << "," << words[2] << ","
+                   << words[3] << "," << words[4] << "," << words[5] << "," << words[6] << "]";
+                Logger::Instance().Log(LogTag::ALPC, ci.str());
+                // Set ConnInfo[0] = SharedSectionBase and ConnInfo[1] = ReadOnlyStaticServerData
+                const uint32_t out_base = kSharedSectionBase;
+                const uint32_t out_srv  = kSharedSectionBase + 0x1000u;
+                arena.WriteValue(conn_info_ptr + 0, out_base);
+                arena.WriteValue(conn_info_ptr + 4, out_srv);
+            }
         }
 
-        Logger::Instance().Log(LogTag::ALPC,
-            std::string("STUB ") + api_name + "(\"" + port_name + "\") -> handle=0x" + std::to_string(h));
+        std::ostringstream oss;
+        oss << "STUB " << api_name << "(\"" << port_name << "\") -> handle=0x" << std::hex << h;
+        Logger::Instance().Log(LogTag::ALPC, oss.str());
         return STATUS_SUCCESS;
     };
 
@@ -2722,8 +2867,64 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         return STATUS_SUCCESS;
     });
 
-    RegisterSyscall("NtAlpcSendWaitReceivePort", [](CpuContext&, GuestArena&) -> NtStatus {
-        Logger::Instance().Log(LogTag::ALPC, "STUB NtAlpcSendWaitReceivePort -> STATUS_SUCCESS");
+    RegisterSyscall("NtAlpcSendWaitReceivePort", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const uint32_t port_handle = ReadSyscallArg(ctx, 0);
+        const uint32_t flags = ReadSyscallArg(ctx, 1);
+        const GuestAddr send_msg = ReadSyscallArg(ctx, 2);
+        const GuestAddr send_attr = ReadSyscallArg(ctx, 3);
+        const GuestAddr recv_msg = ReadSyscallArg(ctx, 4);
+        const GuestAddr buf_len_ptr = ReadSyscallArg(ctx, 5);
+        std::string port_name;
+        if (auto obj = LookupHandle(port_handle)) {
+            port_name = obj->path_or_key;
+        }
+        std::ostringstream oss;
+        oss << "STUB NtAlpcSendWaitReceivePort(h=0x" << std::hex << port_handle
+            << " \"" << port_name << "\", flags=0x" << flags
+            << ", send=0x" << send_msg << ", recv=0x" << recv_msg
+            << ", caller=" << SymbolizeAddress(ctx.Lr()) << ")";
+        if (send_msg != 0) {
+            uint32_t words[16]{};
+            if (arena.Read(send_msg, words, sizeof(words)) == STATUS_SUCCESS) {
+                oss << " send_words=[";
+                for (int i = 0; i < 16; ++i) {
+                    if (i) oss << ",";
+                    oss << std::hex << words[i];
+                }
+                oss << "]";
+            }
+        }
+        if (buf_len_ptr != 0) {
+            uint32_t blen = 0;
+            arena.ReadValue(buf_len_ptr, blen);
+            oss << " recv_len=" << std::dec << blen;
+        }
+        Logger::Instance().Log(LogTag::ALPC, oss.str());
+        if (recv_msg != 0 && ToLower(port_name).find("coremessagingregistrar") != std::string::npos) {
+            uint8_t reply[0x48]{};
+            const uint16_t data_len = 0x30u;   // TotalLength - 0x18 (PORT_MESSAGE32 header)
+            const uint16_t total_len = 0x48u;  // 0x40 header + 8-byte payload
+            const uint16_t msg_type = 2u;      // LPC_REPLY
+            const uint32_t msg_flags = 0u;
+            const uint16_t chunk_idx = 0u;
+            const uint16_t chunk_cnt = 1u;
+            const uint32_t payload_len = 8u;
+            std::memcpy(reply + 0x00, &data_len, 2);
+            std::memcpy(reply + 0x02, &total_len, 2);
+            std::memcpy(reply + 0x04, &msg_type, 2);
+            std::memcpy(reply + 0x28, &msg_flags, 4);
+            std::memcpy(reply + 0x30, &chunk_idx, 2);
+            std::memcpy(reply + 0x32, &chunk_cnt, 2);
+            std::memcpy(reply + 0x38, &payload_len, 4);
+            arena.Write(recv_msg, reply, sizeof(reply));
+            if (buf_len_ptr != 0) {
+                const uint32_t out_len = sizeof(reply);
+                arena.WriteValue(buf_len_ptr, out_len);
+            }
+            Logger::Instance().Log(LogTag::ALPC,
+                "  -> synthesized CoreMessagingRegistrar LPC_REPLY (0x48 bytes)");
+        }
+        (void)send_attr;
         return STATUS_SUCCESS;
     });
 
@@ -2893,6 +3094,87 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             Logger::Instance().Log(LogTag::SYSCALL, oss.str());
         }
         return STATUS_SUCCESS;
+    });
+
+    RegisterSyscall("NtQueryObject", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const uint32_t info_class = ReadSyscallArg(ctx, 1);
+        const GuestAddr buf = ReadSyscallArg(ctx, 2);
+        const uint32_t len = ReadSyscallArg(ctx, 3);
+        const GuestAddr ret_len_ptr = ReadSyscallArg(ctx, 4);
+        if (buf != 0 && len > 0) {
+            const uint32_t zero_len = std::min<uint32_t>(len, 4096u);
+            std::vector<uint8_t> zeros(zero_len, 0);
+            arena.Write(buf, zeros.data(), zero_len);
+        }
+        if (ret_len_ptr != 0) {
+            const uint32_t out_len = (info_class == 4u) ? 2u : len;
+            arena.WriteValue(ret_len_ptr, out_len);
+        }
+        if (trace_syscalls_) {
+            std::ostringstream oss;
+            oss << "STUB NtQueryObject(class=" << info_class << ", len=" << len << ") -> STATUS_SUCCESS";
+            Logger::Instance().Log(LogTag::SYSCALL, oss.str());
+        }
+        return STATUS_SUCCESS;
+    });
+
+    RegisterSyscall("NtSetInformationObject", [](CpuContext&, GuestArena&) -> NtStatus {
+        return STATUS_SUCCESS;
+    });
+
+    RegisterSyscall("NtQueryDebugFilterState", [](CpuContext&, GuestArena&) -> NtStatus {
+        return 0u; // FALSE (disabled)
+    });
+
+    RegisterSyscall("NtQueryInformationJobObject", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const GuestAddr buf = ReadSyscallArg(ctx, 2);
+        const uint32_t len = ReadSyscallArg(ctx, 3);
+        const GuestAddr ret_len_ptr = ReadSyscallArg(ctx, 4);
+        if (buf != 0 && len > 0) {
+            const uint32_t zero_len = std::min<uint32_t>(len, 4096u);
+            std::vector<uint8_t> zeros(zero_len, 0);
+            arena.Write(buf, zeros.data(), zero_len);
+        }
+        if (ret_len_ptr != 0) {
+            const uint32_t out_len = (buf != 0) ? len : 0u;
+            arena.WriteValue(ret_len_ptr, out_len);
+        }
+        return STATUS_SUCCESS;
+    });
+
+    RegisterSyscall("NtRaiseException", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const GuestAddr exc_rec_ptr = ReadSyscallArg(ctx, 0);
+        if (exc_rec_ptr != 0) {
+            uint32_t exc_code = 0;
+            arena.ReadValue(exc_rec_ptr, exc_code);
+            // DBG_PRINTEXCEPTION_C (0x40010006) or DBG_PRINTEXCEPTION_WIDE_C (0x4001000A)
+            if (exc_code == 0x40010006u || exc_code == 0x4001000Au) {
+                uint32_t info0 = 0; // length in chars (including NUL)
+                GuestAddr info1 = 0; // string pointer
+                arena.ReadValue(exc_rec_ptr + 0x14u, info0);
+                arena.ReadValue(exc_rec_ptr + 0x18u, info1);
+                if (info0 == 0 || info1 == 0) {
+                    // Also check +0x18/+0x1C fallback per plan
+                    arena.ReadValue(exc_rec_ptr + 0x18u, info0);
+                    arena.ReadValue(exc_rec_ptr + 0x1Cu, info1);
+                }
+                if (info1 >= 0x10000u && info0 > 0 && info0 <= 4096u) {
+                    if (exc_code == 0x40010006u) {
+                        std::string msg(info0, '\0');
+                        if (arena.Read(info1, msg.data(), info0) == STATUS_SUCCESS) {
+                            RecordDebugString(msg);
+                        }
+                    } else {
+                        std::u16string wmsg(info0, 0);
+                        if (arena.Read(info1, wmsg.data(), info0 * 2u) == STATUS_SUCCESS) {
+                            RecordDebugString(WideToAscii(wmsg));
+                        }
+                    }
+                }
+                return STATUS_SUCCESS;
+            }
+        }
+        return STATUS_NOT_IMPLEMENTED;
     });
 }
 

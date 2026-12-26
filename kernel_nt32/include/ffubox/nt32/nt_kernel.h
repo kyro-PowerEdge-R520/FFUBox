@@ -131,6 +131,7 @@ struct SyscallDiagnosticSummary {
     std::vector<SyscallTraceEntry> unimpl_nt_syscalls;
     std::vector<SyscallTraceEntry> win32k_syscalls;
     std::vector<std::string> missing_files;
+    std::vector<std::string> debug_strings;
     uint32_t threads_created = 0;
     uint64_t total_syscalls = 0;
 };
@@ -163,6 +164,7 @@ public:
 
     void RegisterSyscall(const std::string& name, NtSyscallHandler handler);
     void SetStdoutCallback(std::function<void(const std::string&)> cb) { stdout_cb_ = std::move(cb); }
+    void SetDebugStringCallback(std::function<void(const std::string&)> cb) { debug_string_cb_ = std::move(cb); }
 
     bool ExecuteModule(const LoadedModule& mod,
                        uint64_t max_instructions = 100000,
@@ -234,6 +236,7 @@ private:
                             bool wait_all,
                             GuestAddr timeout_ptr);
     void RecordMissingFile(const std::string& nt_path);
+    void RecordDebugString(const std::string& msg);
 
     GuestArena& arena_;
     ThunkRegistry& thunks_;
@@ -262,6 +265,7 @@ private:
     bool enable_fastmem_ = true;
 
     std::function<void(const std::string&)> stdout_cb_;
+    std::function<void(const std::string&)> debug_string_cb_;
 
     mutable std::mutex state_mutex_;
     struct OverlayRegValue {
@@ -281,6 +285,8 @@ private:
     std::unordered_map<uint32_t, size_t> win32k_index_;
     std::vector<std::string> missing_files_;
     std::unordered_map<std::string, bool> missing_files_seen_;
+    std::vector<std::string> debug_strings_;
+    GuestAddr dbwin_buffer_va_ = 0;
     uint32_t threads_created_ = 0;
     uint64_t total_syscalls_ = 0;
 
