@@ -2706,13 +2706,9 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         return STATUS_SUCCESS;
     });
 
-    RegisterSyscall("NtSetTimer", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+    auto set_timer = [this](GuestArena& arena, uint32_t h, GuestAddr due_ptr, uint32_t period_ms, GuestAddr prev_ptr) -> NtStatus {
         static std::mutex gen_mutex;
         static std::map<KernelHandleObject*, std::shared_ptr<std::atomic<uint64_t>>> gens;
-        const uint32_t h = ReadSyscallArg(ctx, 0);
-        const GuestAddr due_ptr = ReadSyscallArg(ctx, 1);
-        const uint32_t period_ms = ReadSyscallArg(ctx, 5);
-        const GuestAddr prev_ptr = ReadSyscallArg(ctx, 6);
         auto obj = LookupHandle(h);
         if (!obj || obj->kind != KernelHandleObject::Kind::Event || due_ptr == 0) return STATUS_INVALID_HANDLE;
         int64_t due = 0;
@@ -2731,7 +2727,7 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             prev = obj->signaled ? 1u : 0u;
             obj->signaled = false;
         }
-        if (prev_ptr) arena.WriteValue(prev_ptr, prev);
+        if (prev_ptr) arena.WriteValue(prev_ptr, static_cast<uint8_t>(prev));
         const uint64_t my = ++(*gen);
         std::thread([this, obj, gen, my, delay_us, period_ms]() {
             std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
@@ -2744,6 +2740,22 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             } while (gen->load() == my);
         }).detach();
         return STATUS_SUCCESS;
+    };
+    RegisterSyscall("NtSetTimer", [this, set_timer](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        return set_timer(arena, ReadSyscallArg(ctx, 0), ReadSyscallArg(ctx, 1), ReadSyscallArg(ctx, 5), ReadSyscallArg(ctx, 6));
+    });
+    // NtSetTimerEx(Handle, Class, Info, Length); class 0 = TIMER_SET_COALESCABLE_TIMER_INFO (32-bit)
+    RegisterSyscall("NtSetTimerEx", [this, set_timer](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const uint32_t h = ReadSyscallArg(ctx, 0);
+        const uint32_t cls = ReadSyscallArg(ctx, 1);
+        const GuestAddr info = ReadSyscallArg(ctx, 2);
+        const uint32_t len = ReadSyscallArg(ctx, 3);
+        if (cls != 0) return 0xC0000003u;
+        if (info == 0 || len < 0x20) return 0xC0000004u;
+        uint32_t period = 0, prev_ptr = 0;
+        arena.ReadValue(info + 0x14, period);
+        arena.ReadValue(info + 0x1c, prev_ptr);
+        return set_timer(arena, h, info, period, prev_ptr);
     });
 
     RegisterSyscall("NtCancelTimer", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {

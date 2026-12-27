@@ -626,3 +626,14 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 - Timers are modelled as Event-kind handles (notification=manual reset, synchronization=auto). `NtSetTimer` signals from a detached helper thread (relative due times; absolute times fire immediately; periodic supported). `NtCancelTimer` only clears the signal. It does not stop a periodic thread (known limitation).
 - Result of one `test_w10m_shell` cycle: StartHost.exe 6108 syscalls, 4 threads, 91 modules, unimpl_nt=1. D3D11Hle: 3 textures (1440x2560 backbuffer + 2x 1024x1024), 0 VS/PS, 0 RTVs / 2 SRVs, all textures zero-filled.
 - **Next blocker:** `NtSetTimerEx` (SSN 0x0196) from `KERNELBASE.dll+0xb3c36`, R0=handle 0x554.
+
+## 24. Phase 5C.12 — `NtSetTimerEx` (SSN `0x0196`)
+
+- Implemented `NtSetTimerEx(TimerHandle, TimerSetInformationClass, TimerSetInformation, TimerSetInformationLength)` in [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp) by factoring out a shared `set_timer` helper used by both `NtSetTimer` and `NtSetTimerEx`.
+- For class `0` (`TimerSetCoalescableTimer`), validates `TimerSetInformation != 0` and `TimerSetInformationLength >= 0x20` (returning `STATUS_INVALID_INFO_CLASS` `0xC0000003` for unsupported classes and `STATUS_INFO_LENGTH_MISMATCH` `0xC0000004` for invalid buffer/length), reads `DueTime` (`+0x00`), `Period` (`+0x14`), and optional `PreviousStatePtr` (`+0x1c`), and writes the previous signaled state (`0`/`1`) as a `uint8_t` (`BOOLEAN`) if `PreviousStatePtr != 0`.
+- Result of one `test_w10m_shell` run:
+  - `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=920`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+  - `StartHost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=2263`, `unimpl_nt=0`, `win32k=8`, `modules=86`, `threads=3`.
+  - **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=2` (`1440x2560` backbuffer + `1024x1024` SRV, both zero-filled), `RTVs/SRVs=0/1`, `VS/PS=0/0`.
+  - **Observation**: In this run `StartHost.exe` exited early with `Dynarmic ExceptionRaised(0)` at `ntdll.dll+0x49138` (`LR=ntdll.dll+0x352ca`) during theme registry reads (`tid=104` / `tid=116`) before spawning thread 4 or reaching `NtSetTimerEx` (`unimpl_nt=0`).
+
