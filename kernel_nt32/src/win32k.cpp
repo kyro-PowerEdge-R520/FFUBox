@@ -18,6 +18,7 @@ constexpr uint32_t kDefaultPid           = 100u;
 
 // Known W10M 10586 ARMNT win32k SSNs discovered dynamically via MinUser/GDI32/dcomp probes
 constexpr uint32_t kSsnNtGdiDeleteObjectApp          = 0x1005u;
+constexpr uint32_t kSsnNtUserEnumDisplayMonitors     = 0x100Bu;
 constexpr uint32_t kSsnNtGdiOpenDCW                  = 0x1011u;
 constexpr uint32_t kSsnNtUserEnumDisplaySettings     = 0x1014u;
 constexpr uint32_t kSsnNtGdiGetCurrentDpiInfo         = 0x10FCu;
@@ -113,6 +114,13 @@ bool Win32kSubsystem::DispatchSyscall(uint32_t ssn,
     switch (ssn) {
         case kSsnNtGdiDeleteObjectApp: {
             out_name = "NtGdiDeleteObjectApp";
+            out_status = 1u;
+            return true;
+        }
+        case kSsnNtUserEnumDisplayMonitors: {
+            out_name = "NtUserEnumDisplayMonitors";
+            // NtUserEnumDisplayMonitors(hdc, lprcClip, lpfnEnum, dwData)
+            // Stub returns TRUE (1); user-mode monitor callback delivery is not yet wired.
             out_status = 1u;
             return true;
         }

@@ -637,3 +637,25 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
   - **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=2` (`1440x2560` backbuffer + `1024x1024` SRV, both zero-filled), `RTVs/SRVs=0/1`, `VS/PS=0/0`.
   - **Observation**: In this run `StartHost.exe` exited early with `Dynarmic ExceptionRaised(0)` at `ntdll.dll+0x49138` (`LR=ntdll.dll+0x352ca`) during theme registry reads (`tid=104` / `tid=116`) before spawning thread 4 or reaching `NtSetTimerEx` (`unimpl_nt=0`).
 
+## 25. Phase 5C.13 — Clear `PhoneSharedModelInitialization` `E_OUTOFMEMORY` Fast-Fail (`CoCreateInstance` HLE) & Win32k `NtUserEnumDisplayMonitors` (`0x100b`)
+
+### 1. Root Cause
+- Inspecting `[FASTFAIL-STACK]` at `PC=0x244449c` (`StartMenu.dll+0x9449c`, `LR=StartMenu.dll+0x5778d`, `tid=120`) extracted the WIL `FailureInfo`:
+  - `hr=0x8007000e` (`E_OUTOFMEMORY`), source `shell\shellcore\sharedmodel\lib\sharedstartmodel.cpp`, line `0x2b0` (688), return RVA `StartMenu.dll+0x81c4c` (`bl #0x8f580` from `StartMenu.dll+0x81ade`).
+  - Call chain: `StartMenu.dll+0x81ad8` -> `0x828e8` -> `0x83630` (`SharedStartModel::RuntimeClassInitialize`, returning via `0x836aa` / line `0x3a`) -> `0x763e4` (`shell\shellcore\sharedmodel\lib\tiledatalayerfactories.cpp`, line `0x36` at `0x9e040`) -> `0x76428` (`CoCreateInstance`).
+  - `StartMenu.dll+0x76428` calls `CoCreateInstance(CLSID={A6358B41-04B3-477F-B8E5-7EDB1A5D7ACD}, NULL, CLSCTX_INPROC_SERVER (1), IID={8200309E-B0A8-4269-BD55-E0442725D348}, &out)`.
+  - In the W10M `SOFTWARE` hive, `{A6358B41-04B3-477F-B8E5-7EDB1A5D7ACD}` (`Visual Element Event Dispatcher`) is registered with `InProcServer32 = %SystemRoot%\System32\VEEventDispatcher.dll` and `ThreadingModel = Free`. Because `combase.dll` attempted cross-apartment RPC/RPCSS initialization (`ActiveComputerName` / `ComputerName` / `NtOpenEvent` all returned `STATUS_OBJECT_NAME_NOT_FOUND`), `RPCRT4` failed with `RPC_S_OUT_OF_MEMORY` (`14`) -> `HRESULT_FROM_WIN32(14) = 0x8007000E` (`E_OUTOFMEMORY`).
+- Disassembling `StartMenu.dll+0x8db78..0x8db94` showed `StartMenu.dll+0x8db90` calls `api-ms-win-ntuser-sysparams-l1-1-0.dll!EnumDisplayMonitors(NULL, NULL, StartMenu.dll+0x8d8a1, &out)`, identifying win32k `SSN=0x100b` as `NtUserEnumDisplayMonitors`.
+
+### 2. Implementation & Results
+- [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp): Added `RegisterExportHook("combase.dll", "CoCreateInstance", ...)` returning a fake COM object (`IVEEventDispatcher`, 32 slots, `QueryInterface` returning `this`) for `CLSID_VEEventDispatcher` (`{A6358B41-04B3-477F-B8E5-7EDB1A5D7ACD}`), and `REGDB_E_CLASSNOTREG` (`0x80040154`) for unhandled CLSIDs (e.g. out-of-proc `tiledatamodelsvc` `{4B6C85F1-A6D9-433A-9789-89EA153626ED}`).
+- [win32k.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/win32k.cpp): Implemented `kSsnNtUserEnumDisplayMonitors = 0x100b` returning `TRUE` (`1`).
+- Result of one `test_w10m_shell` run:
+  - `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=920`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+  - `StartHost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=6018`, `unimpl_nt=1`, `win32k=9`, `modules=91`, `threads=5` (new `tid=124` spawned at `StartMenu.dll+0x7544c`, exited cleanly via `NtTerminateThread`). `__fastfail(7)` is completely cleared.
+  - **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all zero-filled), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `Blend/DS/RS/Samp=4/1/1/1`.
+  - **CoreUiHle**: `ICoreUI=2`, `Handlers=8`, `Msgs enqueued/dispatched=230/230`, `vtable[28]=944`.
+  - **New unimplemented syscall**: `SSN=0x0119` `NtOpenSemaphore` (`count=1`, `first_caller=KERNELBASE.dll+0xc822a`, called on `tid=124`).
+  - **Next blocker**: Implement `NtOpenSemaphore` (`SSN=0x0119`) and inspect why `tid=120` blocks in `NtWaitForMultipleObjects(2)` after `NtAssociateWaitCompletionPacket` while `StartHost` runs idle with 0 draws/Presents.
+
+

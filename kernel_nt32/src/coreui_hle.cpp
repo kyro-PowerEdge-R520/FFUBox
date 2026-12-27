@@ -371,7 +371,8 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         if (std::strcmp(tag, "CoreUIConnection") == 0 ||
             std::strcmp(tag, "CoreUIClientWindow") == 0 ||
             std::strcmp(tag, "CoreUIHelper") == 0 ||
-            std::strcmp(tag, "CoreUISession") == 0) {
+            std::strcmp(tag, "CoreUISession") == 0 ||
+            std::strcmp(tag, "IVEEventDispatcher") == 0) {
             if (a2 != 0) tc.Arena().WriteValue(a2, this_va);
             tc.SetReturnU32(S_OK);
             return;
@@ -1216,6 +1217,67 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
     // which StartMenu's FAIL_FAST path (entrypoint.cpp:0xf0) turns into __fastfail(7).
     hle.RegisterExportHook("combase.dll", "CoInitializeSecurity", [](ThunkCallContext& tc) {
         tc.SetReturnU32(0); // S_OK
+    });
+
+    // Phase 5C.13: StartMenu's PhoneSharedModelInitialization (sharedstartmodel.cpp:0x2b0 ->
+    // tiledatalayerfactories.cpp:0x36) calls CoCreateInstance(CLSID_VEEventDispatcher,
+    // CLSCTX_INPROC_SERVER, IID_IVEEventDispatcher). Because VEEventDispatcher.dll is registered
+    // with ThreadingModel=Free, combase tries to spin up cross-apartment RPC/RPCSS and fails with
+    // E_OUTOFMEMORY (0x8007000E), triggering __fastfail(7).
+    hle.RegisterExportHook("combase.dll", "CoCreateInstance", [this](ThunkCallContext& tc) {
+        const GuestAddr rclsid_va = tc.ReadArgU32(0);
+        const uint32_t dw_cls_ctx = tc.ReadArgU32(2);
+        const GuestAddr riid_va = tc.ReadArgU32(3);
+        const GuestAddr ppv_va = tc.ReadArgU32(4);
+
+        uint8_t clsid[16]{};
+        if (rclsid_va != 0) {
+            tc.Arena().Read(rclsid_va, clsid, sizeof(clsid));
+        }
+        // {A6358B41-04B3-477F-B8E5-7EDB1A5D7ACD} = Visual Element Event Dispatcher
+        static constexpr uint8_t kClsidVeEventDispatcher[16] = {
+            0x41, 0x8B, 0x35, 0xA6, 0xB3, 0x04, 0x7F, 0x47,
+            0xB8, 0xE5, 0x7E, 0xDB, 0x1A, 0x5D, 0x7A, 0xCD,
+        };
+
+        auto format_guid = [](const uint8_t g[16]) {
+            uint32_t d1 = 0;
+            uint16_t d2 = 0, d3 = 0;
+            std::memcpy(&d1, g + 0, 4);
+            std::memcpy(&d2, g + 4, 2);
+            std::memcpy(&d3, g + 6, 2);
+            char buf[48];
+            std::snprintf(buf, sizeof(buf),
+                          "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+                          d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
+            return std::string(buf);
+        };
+
+        if (std::memcmp(clsid, kClsidVeEventDispatcher, sizeof(clsid)) == 0) {
+            const GuestAddr fake = MakeFakeComObject("IVEEventDispatcher", 32);
+            if (ppv_va != 0) {
+                tc.Arena().WriteValue(ppv_va, fake);
+            }
+            std::ostringstream oss;
+            oss << "[HLE-COM] CoCreateInstance(CLSID_VEEventDispatcher, ctx=0x" << std::hex
+                << dw_cls_ctx << ", riid=0x" << riid_va << ") -> 0x" << fake << " (S_OK)";
+            Logger::Instance().Log(LogTag::THUNK, oss.str());
+            std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+
+        if (ppv_va != 0) {
+            tc.Arena().WriteValue(ppv_va, static_cast<uint32_t>(0));
+        }
+        std::ostringstream oss;
+        oss << "[HLE-COM] CoCreateInstance(clsid=" << format_guid(clsid)
+            << ", ctx=0x" << std::hex << dw_cls_ctx
+            << ", lr=" << kernel_->SymbolizeAddress(tc.Cpu().Lr())
+            << ") -> REGDB_E_CLASSNOTREG";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(0x80040154u); // REGDB_E_CLASSNOTREG
     });
 
     hle.RegisterExportHook("CoreMessaging.dll", "CoreUICreate", [this](ThunkCallContext& tc) {
