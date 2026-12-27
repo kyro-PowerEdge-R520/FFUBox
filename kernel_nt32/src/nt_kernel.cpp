@@ -550,11 +550,47 @@ bool Nt32Kernel::Initialize(const std::string& profile_name,
     pp.DllPath.Length = static_cast<uint16_t>(dll_path.size() * 2);
     pp.DllPath.MaximumLength = static_cast<uint16_t>((dll_path.size() + 1) * 2);
     pp.DllPath.Buffer = dll_str_va;
-    const GuestAddr env_va = kProcessParamsBase + 0xB00u;
-    const std::string env = "SystemRoot=C:\\Windows";
-    WriteUtf16String(arena_, env_va, env);
-    pp.Environment = env_va;
+    // Populate a dedicated 4KB W10M environment block (double-NUL-terminated UTF-16LE)
+    // so RtlExpandEnvironmentStrings / SHGetKnownFolderPath resolve standard W10M vars
+    // (ProgramData, LOCALAPPDATA, USERPROFILE, SystemDrive, windir, OSDataRoot, etc.)
+    // without hitting STATUS_VARIABLE_NOT_FOUND on worker threads.
+    arena_.ReserveAndCommit(kProcessEnvBase, kGuestPageSize, kPageRead | kPageWrite);
+    std::vector<uint8_t> env_zero(kGuestPageSize, 0);
+    arena_.WriteDirect(kProcessEnvBase, env_zero.data(), kGuestPageSize);
+    static const char* const kEnvVars[] = {
+        "ALLUSERSPROFILE=C:\\Data\\ProgramData",
+        "APPDATA=C:\\Data\\Users\\DefApps\\AppData\\Roaming",
+        "CommonProgramFiles=C:\\Programs\\CommonFiles",
+        "ComSpec=C:\\Windows\\System32\\cmd.exe",
+        "LOCALAPPDATA=C:\\Data\\Users\\DefApps\\AppData\\Local",
+        "OSDataRoot=C:\\Data",
+        "Path=C:\\Windows\\System32;C:\\Windows",
+        "PATHEXT=.COM;.EXE;.BAT;.CMD",
+        "PROCESSOR_ARCHITECTURE=ARM",
+        "ProgramData=C:\\Data\\ProgramData",
+        "ProgramFiles=C:\\Programs",
+        "PUBLIC=C:\\Data\\Users\\Public",
+        "SystemDrive=C:",
+        "SystemRoot=C:\\Windows",
+        "TEMP=C:\\Data\\Users\\DefApps\\AppData\\Local\\Temp",
+        "TMP=C:\\Data\\Users\\DefApps\\AppData\\Local\\Temp",
+        "USERPROFILE=C:\\Data\\Users\\DefApps",
+        "windir=C:\\Windows",
+    };
+    std::vector<uint16_t> env_wchars;
+    for (const char* kv : kEnvVars) {
+        for (const char* p = kv; *p; ++p) {
+            env_wchars.push_back(static_cast<uint16_t>(static_cast<unsigned char>(*p)));
+        }
+        env_wchars.push_back(0);
+    }
+    env_wchars.push_back(0); // double-NUL terminator
+    const uint32_t env_bytes = static_cast<uint32_t>(env_wchars.size() * sizeof(uint16_t));
+    arena_.WriteDirect(kProcessEnvBase, env_wchars.data(), env_bytes);
+    pp.Environment = kProcessEnvBase;
     arena_.WriteDirect(kProcessParamsBase, &pp, sizeof(pp));
+    // Win10 RTL_USER_PROCESS_PARAMETERS.EnvironmentSize (+0x290)
+    arena_.WriteValue<uint32_t>(kProcessParamsBase + 0x290u, env_bytes);
 
     // 4. Map NLS codepage/case tables at 0x7FFA0000 (prefer real C_1252.NLS/C_437.NLS/l_intl.nls)
     auto load_host_file = [](const std::string& path) -> std::vector<uint8_t> {

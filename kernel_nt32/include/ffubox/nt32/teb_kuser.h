@@ -6,6 +6,7 @@
 
 namespace ffubox::nt32 {
 
+constexpr GuestAddr kProcessEnvBase    = 0x7FFDB000u; // 4KB process environment block
 constexpr GuestAddr kProcessParamsBase = 0x7FFDC000u;
 constexpr GuestAddr kApiSetMapBase     = 0x7FFB0000u; // 0x7FFB0000..0x7FFC4000
 constexpr GuestAddr kNlsTablesBase     = 0x7FF40000u; // 0x7FF40000..0x7FFA0000 (3 x 128KB slots)

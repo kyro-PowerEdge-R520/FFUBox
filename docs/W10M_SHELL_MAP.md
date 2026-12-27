@@ -871,3 +871,34 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 - **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all zero-filled), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
 - **Unimplemented syscalls / COM / WinRT**: `0` NT unimpls, `0` win32k unimpls, `0` new `CoCreateInstance` or WinRT activation misses.
 - **Next blocker**: `UIXRender` render thread (`tid=108`) is polling `IDXGISwapChain` slots 16/17 (`GetFrameStatistics` / `GetLastPresentCount`) and `ICoreUI_PopDispatchTask` without issuing `CreateRenderTargetView` / `ClearRenderTargetView` / `Draw*` / `Present` yet — either waiting on a frame/dirty-tree trigger or `GetFrameStatistics`/`GetLastPresentCount` return values or `TileDataModel` layout completion.
+
+---
+
+## 34. Phase 5C.23 — Render-Gate Analysis & W10M Process Environment Block (`DefaultLayouts.xml` Unblock)
+
+### 1. Diagnosis
+- **`UIXRender` (`tid=108`) swapchain polling is not the blocker**:
+  - `IDXGISwapChain::vtable[16]` (`GetFrameStatistics`) is called from `UIXRender.dll+0x3f5fc` (inside `UIXRender.dll+0x3f5e4`, invoked at `UIXRender.dll+0x3c206`), and `IDXGISwapChain::vtable[17]` (`GetLastPresentCount`) is called from `UIXRender.dll+0x3f560` (inside `UIXRender.dll+0x3f548`, invoked via `UIXRender.dll+0x3c070` from `UIXRender.dll+0x3c234`).
+  - Both calls return `S_OK` cleanly. The outer frame loop `UIXRender.dll+0x3c114` gates the actual render/present call (`UIXRender.dll+0x3b488` at `+0x3c312`) on dirty/present flags (`[r6+0x440] & 1` and `& 2`) committed by the UI thread (`tid=104`).
+- **`tid=104` deadlocked on `tid=128` (`StartMenu.dll+0x7544c`)**:
+  - Right after loading `ShellControls.DLL` / `Persona.DLL` / `XmlLite.dll` and writing `TileColumnSize` / `BackgroundMode` under `Software\Microsoft\Shell\Start`, `tid=104` calls `NtSetEvent(0x5E0)` to wake layout worker thread `tid=128` (`StartMenu.dll+0x7544c`) and then blocks indefinitely in `NtWaitForSingleObject(0x630)` (preventing `tid=104` from returning to its CoreUI dispatch loop — explaining the 3 undispatched messages in `290/287` — and from committing the first visual tree to `tid=108`).
+  - `tid=128` ran `TileDataModelSvc_4661` -> `StartLayoutInitializationStatics` and then faulted with `Memory fault (write16) at VA=0x0` at `ntdll.dll+0x25a2a` (`RtlExpandEnvironmentStrings`, `LR=0x6a2292bd`, `R0=0xc0000100` `STATUS_VARIABLE_NOT_FOUND`, `R3=0xc0000023` `STATUS_BUFFER_TOO_SMALL`).
+  - Disassembly of `ntdll!RtlpQueryEnvironmentVariable` (`+0x290ec`) and `RtlExpandEnvironmentStrings` (`+0x259fc`) showed that when `Dst == NULL` and `DstLength > 1`, a found variable returns `STATUS_BUFFER_TOO_SMALL` (`cbz r6, 0x6a229194`) without writing to `Dst`, whereas `STATUS_VARIABLE_NOT_FOUND` falls through to `6a225a30: strh r3, [r7]` (`VA=0x0`). Because `PEB->ProcessParameters->Environment` only contained `SystemRoot=C:\Windows` (at `kProcessParamsBase + 0xB00`, only `0x100` bytes before `cmd_va` at `+0xC00`), expanding standard W10M variables failed with `STATUS_VARIABLE_NOT_FOUND`.
+
+### 2. Implementation
+- [teb_kuser.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/teb_kuser.h) & [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp):
+  - Added dedicated 4KB `kProcessEnvBase = 0x7FFDB000u` and populated a double-NUL-terminated UTF-16LE W10M environment block (`ALLUSERSPROFILE`, `APPDATA`, `CommonProgramFiles`, `ComSpec`, `LOCALAPPDATA`, `OSDataRoot`, `Path`, `PATHEXT`, `PROCESSOR_ARCHITECTURE`, `ProgramData`, `ProgramFiles`, `PUBLIC`, `SystemDrive`, `SystemRoot`, `TEMP`, `TMP`, `USERPROFILE`, `windir`), setting `pp.Environment = kProcessEnvBase` and `EnvironmentSize` at `kProcessParamsBase + 0x290`.
+
+### 3. Results (`test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=903`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0` (15s watchdog), `syscalls=7316` (+345), `unimpl_nt=1`, `win32k=9`, `modules=97`, `threads=6`.
+- **`tid=128` progress**:
+  - `ntdll!RtlExpandEnvironmentStrings` NULL-deref fault on `tid=128` is completely eliminated.
+  - `tid=128` successfully expanded and opened `\??\C:\Windows\System32\layouts\DefaultLayouts.xml` (`STATUS_SUCCESS`), called `SHCORE.dll!RoGetAgileReference` and `NtQueryInformationFile`, and progressed into XML DOM parsing in `StartMenu.dll`.
+- **CoreUiHle**: `ICoreUI=3`, `Handlers=8`, `Msgs enqueued/dispatched=290/287`, `vtable[28]=1011`.
+- **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all zero-filled), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+- **New unimplemented syscall / COM miss & next blocker**:
+  - New unimplemented NT syscall: `NtSetInformationFile` (`SSN=0x0027`, called from `KERNELBASE.dll+0xc2fd2` on `DefaultLayouts.xml` handle `0x7A0`).
+  - New COM activation miss: `CoCreateInstance(clsid={88D96A05-F192-11D4-A65F-0040963251E5} [CLSID_DOMDocument60 / msxml6.dll], ctx=0x1 [CLSCTX_INPROC_SERVER], lr=StartMenu.dll+0xee876 / +0xee95c) -> REGDB_E_CLASSNOTREG`.
+  - Because `CLSID_DOMDocument60` fails on both `DefaultLayouts.xml` and the fallback `GetDefaultLayoutXml()` string, `StartMenu.dll` throws via `NtRaiseException` (which returns `STATUS_NOT_IMPLEMENTED` `0xC0000002`, causing recursive `NtRaiseException` on `tid=128`), leaving `tid=104` still waiting on `NtWaitForSingleObject(0x630)`.
+
