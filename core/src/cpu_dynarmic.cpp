@@ -312,6 +312,31 @@ public:
             ex == Dynarmic::A32::Exception::SendEventLocal) {
             return;
         }
+        if (ex == Dynarmic::A32::Exception::UndefinedInstruction &&
+            (jit_->Cpsr() & (1u << 5)) != 0) {
+            // Windows-on-ARM32 kernel-emulated 16-bit Thumb UDF traps:
+            //   0xdefa (udf #0xfa): __rdpmccntr64 / ReadCycleCounter64 -> R0:R1 = 64-bit cycle counter
+            //   0xdefb (udf #0xfb): __fastfail(code in R0) -> fall through to fault handler
+            //   0xdefe (udf #0xfe): __debugbreak() -> fall through to fault handler
+            uint16_t insn = 0;
+            if (arena_.Read(pc & ~1u, &insn, sizeof(insn)) == STATUS_SUCCESS) {
+                if (insn == 0xDEFAu) {
+                    static std::atomic<uint64_t> s_cycle_seq{0};
+                    const auto now_ns = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count());
+                    const uint64_t cycles = now_ns + (++s_cycle_seq * 64ULL);
+                    auto& regs = jit_->Regs();
+                    regs[0] = static_cast<uint32_t>(cycles & 0xFFFFFFFFULL);
+                    regs[1] = static_cast<uint32_t>(cycles >> 32);
+                    // Dynarmic advances PC by current_instruction_size before ExceptionRaised;
+                    // enforce (pc & ~1) + 2 and preserve Thumb state explicitly.
+                    regs[15] = (pc & ~1u) + 2u;
+                    jit_->SetCpsr(jit_->Cpsr() | (1u << 5));
+                    return;
+                }
+            }
+        }
         std::ostringstream oss;
         oss << "Dynarmic ExceptionRaised(" << static_cast<int>(ex)
             << ") at PC=0x" << std::hex << pc
@@ -517,6 +542,18 @@ private:
     bool ExecThumb16(uint32_t pc, uint16_t ins) {
         // NOP / hints
         if (ins == 0xBF00u) {
+            ctx_.r[15] = pc + 2;
+            return true;
+        }
+        // UDF #0xFA: __rdpmccntr64 / ReadCycleCounter64 (WoA32 kernel-emulated cycle counter)
+        if (ins == 0xDEFAu) {
+            static std::atomic<uint64_t> s_cycle_seq{0};
+            const auto now_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+            const uint64_t cycles = now_ns + (++s_cycle_seq * 64ULL);
+            ctx_.r[0] = static_cast<uint32_t>(cycles & 0xFFFFFFFFULL);
+            ctx_.r[1] = static_cast<uint32_t>(cycles >> 32);
             ctx_.r[15] = pc + 2;
             return true;
         }

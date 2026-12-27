@@ -384,6 +384,7 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             std::strcmp(tag, "TileDataModelObj") == 0 ||
             std::strcmp(tag, "TileDataModelSubObj") == 0 ||
             std::strcmp(tag, "TileDataModelStream") == 0 ||
+            std::strcmp(tag, "IObjectCollection") == 0 ||
             std::strcmp(tag, "IAgileReference") == 0) {
             if (a2 != 0) tc.Arena().WriteValue(a2, this_va);
             tc.SetReturnU32(S_OK);
@@ -1392,6 +1393,90 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         return;
     }
 
+    if (std::strcmp(tag, "IObjectCollection") == 0) {
+        // IObjectArray / IObjectCollection (CLSID_EnumerableObjectCollection):
+        //   vtable[3]: GetCount(UINT* pcObjects [r1])
+        //   vtable[4]: GetAt(UINT uiIndex [r1], REFIID riid [r2], void** ppv [r3])
+        //   vtable[5]: AddObject(IUnknown* punk [r1])
+        //   vtable[6]: AddFromArray(IObjectArray* poaSource [r1])
+        //   vtable[7]: RemoveObjectAt(UINT uiIndex [r1])
+        //   vtable[8]: Clear()
+        if (slot == 3) {
+            uint32_t count = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                auto it = object_collections_.find(this_va);
+                if (it != object_collections_.end()) {
+                    count = static_cast<uint32_t>(it->second.size());
+                }
+            }
+            if (a1 != 0) {
+                tc.Arena().WriteValue(a1, count);
+            }
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 4) {
+            GuestAddr item = 0;
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                auto it = object_collections_.find(this_va);
+                if (it != object_collections_.end() && a1 < it->second.size()) {
+                    item = it->second[a1];
+                    ok = true;
+                }
+            }
+            if (!ok || item == 0) {
+                if (a3 != 0) tc.Arena().WriteValue(a3, static_cast<uint32_t>(0));
+                tc.SetReturnU32(0x80070057u); // E_INVALIDARG
+                return;
+            }
+            // QueryInterface(item, riid [a2], ppv [a3]) so the caller gets the requested interface
+            uint32_t vtbl = 0;
+            uint32_t qi_fn = 0;
+            if (tc.Arena().Read(item, &vtbl, 4) == STATUS_SUCCESS && vtbl != 0 &&
+                tc.Arena().Read(vtbl, &qi_fn, 4) == STATUS_SUCCESS && qi_fn != 0) {
+                tc.Cpu().r[0] = item;
+                tc.Cpu().r[1] = a2;
+                tc.Cpu().r[2] = a3;
+                tc.Cpu().SetThumb((qi_fn & 1u) != 0);
+                tc.Cpu().r[15] = qi_fn & ~1u;
+                return;
+            }
+            if (a3 != 0) tc.Arena().WriteValue(a3, item);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 5) {
+            if (a1 != 0) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                object_collections_[this_va].push_back(a1);
+            }
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 7) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = object_collections_.find(this_va);
+            if (it == object_collections_.end() || a1 >= it->second.size()) {
+                tc.SetReturnU32(0x80070057u);
+                return;
+            }
+            it->second.erase(it->second.begin() + a1);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 8) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            object_collections_[this_va].clear();
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
     tc.SetReturnU32(S_OK);
 }
 
@@ -1576,6 +1661,12 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
             0xF1, 0x85, 0x6C, 0x4B, 0xD9, 0xA6, 0x3A, 0x43,
             0x97, 0x89, 0x89, 0xEA, 0x15, 0x36, 0x26, 0xED,
         };
+        // {2D3468C1-36A7-43B6-AC24-D3F02FD9607A} = CLSID_EnumerableObjectCollection (windows.storage.dll,
+        // registered ThreadingModel=Apartment; fails cross-apartment marshaling on MTA workers without RPCSS)
+        static constexpr uint8_t kClsidEnumerableObjectCollection[16] = {
+            0xC1, 0x68, 0x34, 0x2D, 0xA7, 0x36, 0xB6, 0x43,
+            0xAC, 0x24, 0xD3, 0xF0, 0x2F, 0xD9, 0x60, 0x7A,
+        };
         auto format_guid = [](const uint8_t g[16]) {
             uint32_t d1 = 0;
             uint16_t d2 = 0, d3 = 0;
@@ -1600,6 +1691,9 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
         } else if (std::memcmp(clsid, kClsidTileDataModelSvc4B6C, sizeof(clsid)) == 0) {
             fake_tag = "TileDataModelSvc_4B6C";
             clsid_name = "CLSID_TileDataModelSvc_4B6C";
+        } else if (std::memcmp(clsid, kClsidEnumerableObjectCollection, sizeof(clsid)) == 0) {
+            fake_tag = "IObjectCollection";
+            clsid_name = "CLSID_EnumerableObjectCollection";
         }
 
         if (fake_tag != nullptr) {

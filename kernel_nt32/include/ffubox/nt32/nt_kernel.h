@@ -267,8 +267,31 @@ private:
     mutable std::mutex wait_mutex_;
     std::condition_variable wait_cv_;
 
+    struct WorkerFactoryState {
+        GuestAddr start_routine = 0;
+        GuestAddr start_parameter = 0;
+        uint32_t completion_port = 0;
+        uint32_t max_threads = 4;
+        uint32_t stack_reserve = 0;
+        std::mutex mutex;
+        std::condition_variable cv;
+        uint32_t pending_releases = 0;
+        uint32_t active_workers = 0;
+        uint32_t waiting_workers = 0;
+        bool shutdown = false;
+    };
+
+    NtStatus SpawnGuestThread(GuestAddr start_routine,
+                              GuestAddr argument,
+                              uint32_t create_flags,
+                              uint32_t stack_reserve,
+                              uint32_t stack_max,
+                              uint32_t* out_handle,
+                              GuestArena& arena);
+
     mutable std::mutex threads_mutex_;
     std::vector<std::shared_ptr<GuestThread>> worker_threads_;
+    std::unordered_map<uint32_t, std::shared_ptr<WorkerFactoryState>> worker_factories_;
     std::atomic<uint32_t> next_tid_{108u};
     std::atomic<uint32_t> next_cpu_index_{1u};
     std::atomic<GuestAddr> next_worker_teb_{0x7FC00000u};

@@ -271,8 +271,170 @@ void Nt32Kernel::RequestStopAll() {
             }
             wt->suspend_cv.notify_all();
         }
+        for (auto& kv : worker_factories_) {
+            if (kv.second) {
+                kv.second->cv.notify_all();
+            }
+        }
     }
     wait_cv_.notify_all();
+}
+
+NtStatus Nt32Kernel::SpawnGuestThread(GuestAddr start_routine,
+                                      GuestAddr argument,
+                                      uint32_t create_flags,
+                                      uint32_t stack_reserve,
+                                      uint32_t stack_max,
+                                      uint32_t* out_handle,
+                                      GuestArena& arena) {
+    if (start_routine == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (terminated_.load(std::memory_order_acquire)) {
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    const uint32_t new_tid = next_tid_.fetch_add(4u);
+    const uint32_t cpu_idx = next_cpu_index_.fetch_add(1u);
+    const GuestAddr teb_va = next_worker_teb_.fetch_add(0x2000u);
+    if (teb_va + 0x2000u > kSharedSectionBase) {
+        return STATUS_NO_MEMORY;
+    }
+    if (arena.ReserveAndCommit(teb_va, 0x2000u, kPageRead | kPageWrite) != STATUS_SUCCESS) {
+        return STATUS_NO_MEMORY;
+    }
+
+    uint32_t stack_sz = std::max<uint32_t>(std::max(stack_reserve, stack_max), 0x100000u);
+    stack_sz = (stack_sz + (kNtAllocGranularity - 1u)) & ~(kNtAllocGranularity - 1u);
+    GuestAddr stack_bottom = 0;
+    if (arena.Reserve(stack_bottom, stack_sz) != STATUS_SUCCESS) {
+        return STATUS_NO_MEMORY;
+    }
+    if (arena.Commit(stack_bottom, stack_sz, kPageRead | kPageWrite) != STATUS_SUCCESS) {
+        arena.Release(stack_bottom, 0);
+        return STATUS_NO_MEMORY;
+    }
+    arena.Protect(stack_bottom, kGuestPageSize, kPageRead | kPageWrite | kPageGuard);
+    const GuestAddr stack_top = stack_bottom + stack_sz;
+
+    Teb32 teb{};
+    teb.NtTib.ExceptionList = 0xFFFFFFFFu;
+    teb.NtTib.StackBase = stack_top;
+    teb.NtTib.StackLimit = stack_bottom + kGuestPageSize;
+    teb.NtTib.Self = teb_va;
+    teb.ClientIdUniqueProcess = pid_;
+    teb.ClientIdUniqueThread = new_tid;
+    teb.ProcessEnvironmentBlock = kPebBase;
+    arena.WriteDirect(teb_va, &teb, sizeof(teb));
+
+    auto hobj = std::make_shared<KernelHandleObject>();
+    hobj->kind = KernelHandleObject::Kind::Thread;
+    hobj->thread_id = new_tid;
+    hobj->path_or_key = "Thread_" + std::to_string(new_tid);
+
+    auto gt = std::make_shared<GuestThread>();
+    gt->tid = new_tid;
+    gt->cpu_index = cpu_idx;
+    gt->teb_addr = teb_va;
+    gt->stack_base = stack_top;
+    gt->stack_limit = stack_bottom;
+    gt->handle_obj = hobj;
+    gt->suspend_count = (create_flags & 0x1u) ? 1 : 0; // CREATE_SUSPENDED
+    gt->cpu = CreateCpuBackend(arena_, enable_fastmem_, cpu_idx);
+    gt->cpu->Context().tpidrurw = teb_va;
+    gt->cpu->SetSyscallCallback([this](CpuContext& c, uint32_t imm) {
+        HandleSvc(c, imm);
+    });
+    gt->cpu->SetCp15ReadCallback([](CpuContext& c, uint32_t crn, uint32_t opc1, uint32_t crm, uint32_t opc2) -> uint32_t {
+        if (crn == 13 && opc1 == 0 && crm == 0 && opc2 == 2) {
+            return c.tpidrurw;
+        }
+        return 0;
+    });
+
+    const GuestAddr ctx_va = (stack_top - 0x400u) & ~0xFu;
+    ArmntContext32 gctx{};
+    gctx.ContextFlags = 0x00200007u;
+    gctx.R0 = argument;
+    gctx.Sp = ctx_va - 0x40u;
+    gctx.Lr = 0;
+    gctx.Pc = start_routine | 1u;
+    gctx.Cpsr = 0x00000030u;
+    arena.WriteDirect(ctx_va, &gctx, sizeof(gctx));
+
+    uint32_t h = 0;
+    if (out_handle != nullptr) {
+        h = AllocHandlePtr(hobj);
+        *out_handle = h;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        threads_created_ += 1;
+    }
+    {
+        std::lock_guard<std::mutex> lock(threads_mutex_);
+        worker_threads_.push_back(gt);
+    }
+
+    std::ostringstream oss;
+    oss << "NtCreateThreadEx(tid=" << new_tid << ", start=0x" << std::hex << start_routine
+        << " (" << SymbolizeAddress(start_routine) << ")"
+        << ", arg=0x" << argument << ", flags=0x" << create_flags
+        << ", teb=0x" << teb_va << ") -> handle=0x" << h;
+    Logger::Instance().Log(LogTag::SYSCALL, oss.str());
+
+    const GuestAddr ldr_entry = ldr_init_va_;
+    const GuestAddr ntdll_b = ntdll_base_;
+    gt->host_thread = std::thread([this, gt, ctx_va, start_routine, argument, ldr_entry, ntdll_b]() {
+        tls_current_guest_thread = gt.get();
+        {
+            std::unique_lock<std::mutex> slock(gt->suspend_mutex);
+            while (gt->suspend_count > 0 && !terminated_.load(std::memory_order_acquire) &&
+                   !gt->exited.load(std::memory_order_acquire)) {
+                gt->suspend_cv.wait_for(slock, std::chrono::milliseconds(20));
+            }
+        }
+        if (!terminated_.load(std::memory_order_acquire) && !gt->exited.load(std::memory_order_acquire)) {
+            auto& c = gt->cpu->Context();
+            c.r.fill(0);
+            c.tpidrurw = gt->teb_addr;
+            c.SetThumb(true);
+            c.SetLr(0);
+            c.SetSp(ctx_va - 0x40u);
+            if (ldr_entry != 0 && ntdll_b != 0) {
+                c.r[0] = ctx_va;
+                c.r[1] = ntdll_b;
+                c.SetPc(ldr_entry & ~1u);
+            } else {
+                c.r[0] = argument;
+                c.SetPc(start_routine & ~1u);
+            }
+            gt->cpu->Run(2000000000ULL);
+            if (!gt->cpu->LastError().empty()) {
+                Logger::Instance().Log(LogTag::CPU_JIT,
+                    "Worker thread tid=" + std::to_string(gt->tid) +
+                    " fault: " + gt->cpu->LastError());
+            } else if (!terminated_.load(std::memory_order_acquire) &&
+                       !gt->exited.load(std::memory_order_acquire)) {
+                Logger::Instance().Log(LogTag::CPU_JIT,
+                    "Worker thread tid=" + std::to_string(gt->tid) +
+                    " stopped (instruction budget or halt) at PC=" +
+                    SymbolizeAddress(gt->cpu->Context().Pc()));
+            }
+        }
+        gt->exited.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> wlock(wait_mutex_);
+            gt->handle_obj->thread_exited = true;
+            gt->handle_obj->thread_exit_code = gt->exit_code.load(std::memory_order_acquire);
+            gt->handle_obj->signaled = true;
+        }
+        wait_cv_.notify_all();
+        tls_current_guest_thread = nullptr;
+    });
+
+    return STATUS_SUCCESS;
 }
 
 void Nt32Kernel::StopAndJoinAllThreads() {
@@ -2014,148 +2176,13 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         if (out_handle_ptr == 0 || start_routine == 0) {
             return STATUS_INVALID_PARAMETER;
         }
-        if (terminated_.load(std::memory_order_acquire)) {
-            return STATUS_UNSUCCESSFUL;
+        uint32_t h = 0;
+        const NtStatus st = SpawnGuestThread(
+            start_routine, argument, create_flags, stack_reserve, stack_max, &h, arena);
+        if (st == STATUS_SUCCESS) {
+            arena.WriteValue(out_handle_ptr, h);
         }
-
-        const uint32_t new_tid = next_tid_.fetch_add(4u);
-        const uint32_t cpu_idx = next_cpu_index_.fetch_add(1u);
-        const GuestAddr teb_va = next_worker_teb_.fetch_add(0x2000u);
-        if (teb_va + 0x2000u > kSharedSectionBase) {
-            return STATUS_NO_MEMORY;
-        }
-        if (arena.ReserveAndCommit(teb_va, 0x2000u, kPageRead | kPageWrite) != STATUS_SUCCESS) {
-            return STATUS_NO_MEMORY;
-        }
-
-        uint32_t stack_sz = std::max<uint32_t>(std::max(stack_reserve, stack_max), 0x100000u);
-        stack_sz = (stack_sz + (kNtAllocGranularity - 1u)) & ~(kNtAllocGranularity - 1u);
-        GuestAddr stack_bottom = 0;
-        if (arena.Reserve(stack_bottom, stack_sz) != STATUS_SUCCESS) {
-            return STATUS_NO_MEMORY;
-        }
-        if (arena.Commit(stack_bottom, stack_sz, kPageRead | kPageWrite) != STATUS_SUCCESS) {
-            arena.Release(stack_bottom, 0);
-            return STATUS_NO_MEMORY;
-        }
-        arena.Protect(stack_bottom, kGuestPageSize, kPageRead | kPageWrite | kPageGuard);
-        const GuestAddr stack_top = stack_bottom + stack_sz;
-
-        Teb32 teb{};
-        teb.NtTib.ExceptionList = 0xFFFFFFFFu;
-        teb.NtTib.StackBase = stack_top;
-        teb.NtTib.StackLimit = stack_bottom + kGuestPageSize;
-        teb.NtTib.Self = teb_va;
-        teb.ClientIdUniqueProcess = pid_;
-        teb.ClientIdUniqueThread = new_tid;
-        teb.ProcessEnvironmentBlock = kPebBase;
-        arena.WriteDirect(teb_va, &teb, sizeof(teb));
-
-        auto hobj = std::make_shared<KernelHandleObject>();
-        hobj->kind = KernelHandleObject::Kind::Thread;
-        hobj->thread_id = new_tid;
-        hobj->path_or_key = "Thread_" + std::to_string(new_tid);
-
-        auto gt = std::make_shared<GuestThread>();
-        gt->tid = new_tid;
-        gt->cpu_index = cpu_idx;
-        gt->teb_addr = teb_va;
-        gt->stack_base = stack_top;
-        gt->stack_limit = stack_bottom;
-        gt->handle_obj = hobj;
-        gt->suspend_count = (create_flags & 0x1u) ? 1 : 0; // CREATE_SUSPENDED
-        gt->cpu = CreateCpuBackend(arena_, enable_fastmem_, cpu_idx);
-        gt->cpu->Context().tpidrurw = teb_va;
-        gt->cpu->SetSyscallCallback([this](CpuContext& c, uint32_t imm) {
-            HandleSvc(c, imm);
-        });
-        gt->cpu->SetCp15ReadCallback([](CpuContext& c, uint32_t crn, uint32_t opc1, uint32_t crm, uint32_t opc2) -> uint32_t {
-            if (crn == 13 && opc1 == 0 && crm == 0 && opc2 == 2) {
-                return c.tpidrurw;
-            }
-            return 0;
-        });
-
-        const GuestAddr ctx_va = (stack_top - 0x400u) & ~0xFu;
-        ArmntContext32 gctx{};
-        gctx.ContextFlags = 0x00200007u;
-        gctx.R0 = argument;
-        gctx.Sp = ctx_va - 0x40u;
-        gctx.Lr = 0;
-        gctx.Pc = start_routine | 1u;
-        gctx.Cpsr = 0x00000030u;
-        arena.WriteDirect(ctx_va, &gctx, sizeof(gctx));
-
-        const uint32_t h = AllocHandlePtr(hobj);
-        arena.WriteValue(out_handle_ptr, h);
-
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            threads_created_ += 1;
-        }
-        {
-            std::lock_guard<std::mutex> lock(threads_mutex_);
-            worker_threads_.push_back(gt);
-        }
-
-        std::ostringstream oss;
-        oss << "NtCreateThreadEx(tid=" << new_tid << ", start=0x" << std::hex << start_routine
-            << " (" << SymbolizeAddress(start_routine) << ")"
-            << ", arg=0x" << argument << ", flags=0x" << create_flags
-            << ", teb=0x" << teb_va << ") -> handle=0x" << h;
-        Logger::Instance().Log(LogTag::SYSCALL, oss.str());
-
-        const GuestAddr ldr_entry = ldr_init_va_;
-        const GuestAddr ntdll_b = ntdll_base_;
-        gt->host_thread = std::thread([this, gt, ctx_va, start_routine, argument, ldr_entry, ntdll_b]() {
-            tls_current_guest_thread = gt.get();
-            {
-                std::unique_lock<std::mutex> slock(gt->suspend_mutex);
-                while (gt->suspend_count > 0 && !terminated_.load(std::memory_order_acquire) &&
-                       !gt->exited.load(std::memory_order_acquire)) {
-                    gt->suspend_cv.wait_for(slock, std::chrono::milliseconds(20));
-                }
-            }
-            if (!terminated_.load(std::memory_order_acquire) && !gt->exited.load(std::memory_order_acquire)) {
-                auto& c = gt->cpu->Context();
-                c.r.fill(0);
-                c.tpidrurw = gt->teb_addr;
-                c.SetThumb(true);
-                c.SetLr(0);
-                c.SetSp(ctx_va - 0x40u);
-                if (ldr_entry != 0 && ntdll_b != 0) {
-                    c.r[0] = ctx_va;
-                    c.r[1] = ntdll_b;
-                    c.SetPc(ldr_entry & ~1u);
-                } else {
-                    c.r[0] = argument;
-                    c.SetPc(start_routine & ~1u);
-                }
-                gt->cpu->Run(2000000000ULL);
-                if (!gt->cpu->LastError().empty()) {
-                    Logger::Instance().Log(LogTag::CPU_JIT,
-                        "Worker thread tid=" + std::to_string(gt->tid) +
-                        " fault: " + gt->cpu->LastError());
-                } else if (!terminated_.load(std::memory_order_acquire) &&
-                           !gt->exited.load(std::memory_order_acquire)) {
-                    Logger::Instance().Log(LogTag::CPU_JIT,
-                        "Worker thread tid=" + std::to_string(gt->tid) +
-                        " stopped (instruction budget or halt) at PC=" +
-                        SymbolizeAddress(gt->cpu->Context().Pc()));
-                }
-            }
-            gt->exited.store(true, std::memory_order_release);
-            {
-                std::lock_guard<std::mutex> wlock(wait_mutex_);
-                gt->handle_obj->thread_exited = true;
-                gt->handle_obj->thread_exit_code = gt->exit_code.load(std::memory_order_acquire);
-                gt->handle_obj->signaled = true;
-            }
-            wait_cv_.notify_all();
-            tls_current_guest_thread = nullptr;
-        });
-
-        return STATUS_SUCCESS;
+        return st;
     });
 
     RegisterSyscall("NtResumeThread", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
@@ -3381,11 +3408,26 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
 
     RegisterSyscall("NtCreateWorkerFactory", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
         const GuestAddr out_handle_ptr = ReadSyscallArg(ctx, 0);
+        const uint32_t completion_port = ReadSyscallArg(ctx, 3);
+        const GuestAddr start_routine  = ReadSyscallArg(ctx, 5);
+        const GuestAddr start_param    = ReadSyscallArg(ctx, 6);
+        const uint32_t max_threads     = ReadSyscallArg(ctx, 7);
+        const uint32_t stack_reserve   = ReadSyscallArg(ctx, 8);
         if (out_handle_ptr == 0) return STATUS_INVALID_PARAMETER;
         KernelHandleObject obj;
         obj.kind = KernelHandleObject::Kind::Event;
         obj.path_or_key = "WorkerFactory";
         const uint32_t h = AllocHandle(std::move(obj));
+        auto wf = std::make_shared<WorkerFactoryState>();
+        wf->start_routine = start_routine;
+        wf->start_parameter = start_param;
+        wf->completion_port = completion_port;
+        wf->max_threads = (max_threads > 0 && max_threads < 8) ? max_threads : 4u;
+        wf->stack_reserve = stack_reserve;
+        {
+            std::lock_guard<std::mutex> lock(threads_mutex_);
+            worker_factories_[h] = wf;
+        }
         arena.WriteValue(out_handle_ptr, h);
         return STATUS_SUCCESS;
     });
@@ -3394,7 +3436,116 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         return STATUS_SUCCESS;
     });
 
-    RegisterSyscall("NtReleaseWorkerFactoryWorker", [](CpuContext&, GuestArena&) -> NtStatus {
+    RegisterSyscall("NtReleaseWorkerFactoryWorker", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const uint32_t wf_handle = ReadSyscallArg(ctx, 0);
+        std::shared_ptr<WorkerFactoryState> wf;
+        {
+            std::lock_guard<std::mutex> lock(threads_mutex_);
+            auto it = worker_factories_.find(wf_handle);
+            if (it != worker_factories_.end()) wf = it->second;
+        }
+        if (!wf) {
+            return STATUS_SUCCESS;
+        }
+        bool should_spawn = false;
+        {
+            std::lock_guard<std::mutex> lock(wf->mutex);
+            wf->pending_releases += 1;
+            if (wf->waiting_workers == 0 && wf->active_workers < wf->max_threads) {
+                wf->active_workers += 1;
+                should_spawn = true;
+            }
+        }
+        wf->cv.notify_one();
+        if (should_spawn && wf->start_routine != 0 && !terminated_.load(std::memory_order_acquire)) {
+            const NtStatus st = SpawnGuestThread(
+                wf->start_routine, wf->start_parameter, 0, wf->stack_reserve, wf->stack_reserve, nullptr, arena);
+            if (st != STATUS_SUCCESS) {
+                std::lock_guard<std::mutex> lock(wf->mutex);
+                if (wf->active_workers > 0) wf->active_workers -= 1;
+            }
+        }
+        return STATUS_SUCCESS;
+    });
+
+    RegisterSyscall("NtWaitForWorkViaWorkerFactory", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const uint32_t wf_handle = ReadSyscallArg(ctx, 0);
+        const GuestAddr mini_packets_ptr = ReadSyscallArg(ctx, 1);
+        const GuestAddr packets_returned_ptr = ReadSyscallArg(ctx, 3);
+        std::shared_ptr<WorkerFactoryState> wf;
+        {
+            std::lock_guard<std::mutex> lock(threads_mutex_);
+            auto it = worker_factories_.find(wf_handle);
+            if (it != worker_factories_.end()) wf = it->second;
+        }
+        if (!wf) {
+            if (packets_returned_ptr != 0) arena.WriteValue(packets_returned_ptr, static_cast<uint32_t>(0));
+            return 0x00000102u; // STATUS_TIMEOUT
+        }
+        std::unique_lock<std::mutex> lock(wf->mutex);
+        wf->waiting_workers += 1;
+        while (wf->pending_releases == 0 && !wf->shutdown && !terminated_.load(std::memory_order_acquire)) {
+            wf->cv.wait_for(lock, std::chrono::milliseconds(20));
+        }
+        wf->waiting_workers -= 1;
+        if (wf->shutdown || terminated_.load(std::memory_order_acquire)) {
+            if (packets_returned_ptr != 0) arena.WriteValue(packets_returned_ptr, static_cast<uint32_t>(0));
+            return 0x00000102u; // STATUS_TIMEOUT
+        }
+        if (wf->pending_releases > 0) {
+            wf->pending_releases -= 1;
+        }
+        lock.unlock();
+        // TppWorkerThread's packet loop requires *PacketsReturned >= 1; a 16-byte zeroed
+        // FILE_IO_COMPLETION_INFORMATION (KeyContext == 0) signals a user-mode TP_WORK wake.
+        if (mini_packets_ptr != 0) {
+            uint8_t zero_pkt[16]{};
+            arena.Write(mini_packets_ptr, zero_pkt, sizeof(zero_pkt));
+        }
+        if (packets_returned_ptr != 0) {
+            arena.WriteValue(packets_returned_ptr, static_cast<uint32_t>(1));
+        }
+        return STATUS_SUCCESS;
+    });
+
+    RegisterSyscall("NtWorkerFactoryWorkerReady", [](CpuContext&, GuestArena&) -> NtStatus {
+        return STATUS_SUCCESS;
+    });
+
+    RegisterSyscall("NtShutdownWorkerFactory", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const uint32_t wf_handle = ReadSyscallArg(ctx, 0);
+        const GuestAddr pending_ptr = ReadSyscallArg(ctx, 1);
+        std::shared_ptr<WorkerFactoryState> wf;
+        {
+            std::lock_guard<std::mutex> lock(threads_mutex_);
+            auto it = worker_factories_.find(wf_handle);
+            if (it != worker_factories_.end()) wf = it->second;
+        }
+        if (wf) {
+            {
+                std::lock_guard<std::mutex> lock(wf->mutex);
+                wf->shutdown = true;
+            }
+            wf->cv.notify_all();
+        }
+        if (pending_ptr != 0) {
+            arena.WriteValue(pending_ptr, static_cast<uint32_t>(0));
+        }
+        return STATUS_SUCCESS;
+    });
+
+    RegisterSyscall("NtQueryInformationWorkerFactory", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const GuestAddr info_buf = ReadSyscallArg(ctx, 2);
+        const uint32_t info_len = ReadSyscallArg(ctx, 3);
+        const GuestAddr ret_len_ptr = ReadSyscallArg(ctx, 4);
+        if (info_buf != 0 && info_len > 0) {
+            const uint32_t to_zero = (info_len > 4096u) ? 4096u : info_len;
+            std::vector<uint8_t> zeros(to_zero, 0);
+            arena.Write(info_buf, zeros.data(), to_zero);
+        }
+        if (ret_len_ptr != 0) {
+            arena.WriteValue(ret_len_ptr, info_len);
+        }
         return STATUS_SUCCESS;
     });
 
@@ -3589,15 +3740,34 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         return STATUS_SUCCESS;
     });
 
-    RegisterSyscall("NtRaiseHardError", [this](CpuContext& ctx, GuestArena&) -> NtStatus {
+    RegisterSyscall("NtRaiseHardError", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
         const uint32_t err_status = ReadSyscallArg(ctx, 0);
         const uint32_t num_params = ReadSyscallArg(ctx, 1);
         const uint32_t params_ptr = ReadSyscallArg(ctx, 3);
         std::ostringstream oss;
         oss << "NtRaiseHardError(status=0x" << std::uppercase << std::hex << std::setw(8) << std::setfill('0')
             << err_status << ", num_params=" << std::dec << num_params
-            << ", params=0x" << std::hex << params_ptr << ") — halting";
+            << ", params=0x" << std::hex << params_ptr
+            << ", lr=" << SymbolizeAddress(ctx.Lr()) << ") — halting";
         Logger::Instance().Log(LogTag::SYSCALL, oss.str());
+        // Log symbolized code pointers from the calling stack to aid diagnosing unhandled exceptions.
+        const GuestAddr sp = ctx.Sp();
+        int shown = 0;
+        for (uint32_t off = 0; off < 0x1000u && shown < 20; off += 4u) {
+            uint32_t val = 0;
+            if (arena.Read(sp + off, &val, 4) != STATUS_SUCCESS) break;
+            if ((val & 1u) == 0 || val < 0x10000u) continue;
+            const std::string sym = SymbolizeAddress(val);
+            if (sym.find('+') != std::string::npos &&
+                sym.find("ntdll.dll+") == std::string::npos &&
+                sym.find("KERNELBASE.dll+") == std::string::npos &&
+                sym.find("kernelbase.dll+") == std::string::npos) {
+                std::ostringstream soss;
+                soss << "  HardError stack[+0x" << std::hex << off << "] = " << sym;
+                Logger::Instance().Log(LogTag::SYSCALL, soss.str());
+                ++shown;
+            }
+        }
         exit_code_.store(err_status, std::memory_order_release);
         RequestStopAll();
         return STATUS_SUCCESS;

@@ -1013,3 +1013,33 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
   - `unimpl_nt=0` (0 unimplemented NT syscalls).
   - 1 new out-of-proc COM miss: `CoCreateInstance(clsid={228826AF-02E1-4226-A9E0-99A855E455A6}, ctx=0x404, lr=StartMenu.dll+0x825cc) -> REGDB_E_CLASSNOTREG`.
   - **Next blocker**: Both `tid=128` and `tid=104` faulted with `Dynarmic ExceptionRaised(0)` (`UndefinedInstruction`) at `ntdll.dll+0x49138` (`LR=ntdll.dll+0x352ca`, `RtlAcquireSRWLockExclusive` → `RtlBackoff`) executing `udf #0xfa` (`0xdefa`), the Windows-on-ARM32 kernel-emulated `ReadCycleCounter64` (`__rdpmccntr64`) instruction used to seed multi-processor SRWLock spin backoff when `PEB.NumberOfProcessors > 1`. Emulating `UDF #0xFA` in the Dynarmic `ExceptionRaised` handler (returning a monotonic 64-bit cycle counter in `R0:R1` and advancing `PC += 2`) will unblock both `tid=104` and `tid=128`.
+
+
+---
+
+## 39. Phase 5C.29 — WoA32 `udf #0xfa`, `IObjectCollection`, and NT WorkerFactory Threadpool
+
+### 1. Root-Cause Fixes (5 Fix-Build-Run Iterations)
+- **Iteration 1 — WoA32 `udf #0xfa` (`__rdpmccntr64` / `ReadCycleCounter64`)** ([cpu_dynarmic.cpp](file:///Users/kyro/Downloads/FFUBox/core/src/cpu_dynarmic.cpp)):
+  - Emulated Thumb-16 `0xDEFA` (`udf #0xfa`) in both `DynarmicCpuBackend::ExceptionRaised` and `Thumb2BringupCpu::ExecThumb16`, returning a monotonic 64-bit counter (`steady_clock` ns + `++seq * 64`) in `R0:R1` and advancing `PC = (pc & ~1) + 2` with Thumb state preserved.
+  - Verified `{228826AF-02E1-4226-A9E0-99A855E455A6}` (`StartMenu.dll+0x825cc`, `imagequeuemanager.cpp`) is non-fatal (logs and returns cleanly without fastfail).
+  - Unblocked `tid=104` and `tid=128` across `RtlBackoff`, raising `StartHost.exe` from `3004` to `13595` syscalls (`modules=98`, `threads=8`) and exposing the next fault on `tid=136` at `StartMenu.dll+0x515de` (`entrypointprovider.cpp`).
+- **Iteration 2 — `CLSID_EnumerableObjectCollection` (`IObjectCollection`)** ([coreui_hle.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/coreui_hle.h), [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - `StartMenu.dll+0x7dda8` called `CoCreateInstance({2D3468C1-36A7-43B6-AC24-D3F02FD9607A}, CLSCTX_INPROC_SERVER)` (`CLSID_EnumerableObjectCollection`, registered `ThreadingModel=Apartment` in `windows.storage.dll`), which failed cross-apartment marshaling on MTA worker threads without RPCSS and left `*ppOut = NULL` at `StartMenu.dll+0x515de`.
+  - Implemented an in-process HLE `IObjectCollection` (`GetCount`, `GetAt` forwarding `QueryInterface`, `AddObject`, `RemoveObjectAt`, `Clear`), eliminating **all** worker thread faults and allowing `tid=132` to signal `0x644` and wake `tid=104`.
+- **Iterations 3–5 — NT WorkerFactory Threadpool (`Tp*` / `TrySubmitThreadpoolCallback`)** ([nt_kernel.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/nt_kernel.h), [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp)):
+  - After waking from `0x644`, `tid=104` blocked on `0x648` waiting for a `TrySubmitThreadpoolCallback` work item because `NtReleaseWorkerFactoryWorker` was a no-op stub.
+  - Refactored `NtCreateThreadEx` into `Nt32Kernel::SpawnGuestThread` and implemented `WorkerFactoryState` across `NtCreateWorkerFactory`, `NtReleaseWorkerFactoryWorker`, `NtWaitForWorkViaWorkerFactory`, `NtWorkerFactoryWorkerReady`, `NtShutdownWorkerFactory`, and `NtQueryInformationWorkerFactory`.
+  - Fixed the `TppWorkerThread` (`ntdll.dll+0x2f2a4`) packet-count ABI: `NtWaitForWorkViaWorkerFactory` must return `*PacketsReturned = 1` with a zeroed 16-byte `FILE_IO_COMPLETION_INFORMATION` (`KeyContext == 0`) to signal a user-mode `TP_WORK` wake (returning `0` underflowed `r4 = 0 - 1` into a 4B-iteration loop).
+  - Added symbolized stack-frame diagnostics to `NtRaiseHardError` to pinpoint unhandled exception throw sites.
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=2396`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0xf06d7363` (`Watchdog timeout: no`), `syscalls=7155`, `unimpl_nt=0`, `win32k=9`, `modules=99`, `threads=12`.
+- **Major milestone**: `TppWorkerThread` (`tid=152`) executed the `TrySubmitThreadpoolCallback` work item and signaled `0x648`, unblocking `tid=104`. `tid=104` finished `StartMenu.dll` layout initialization, loaded **`dwrite.dll`** (99th module), read theme accent colors (`Themes\1\Accents\5`), wrote `TileColumnSize`, and entered **`UIXRender.dll!SpGLCompileEffect` / `SpInvokeMethod` / `UIXn.dll`**.
+- **CoreUiHle**: `ICoreUI=3`, `Handlers=8`, `Msgs enqueued/dispatched=291/287`, `vtable[28]=380`.
+- **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all `nonZero=no`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+
+### 3. Next Blocker
+- `tid=104` exited via `NtRaiseHardError(0xF06D7363)` (unhandled C++ exception `0xE06D7363`) thrown at `StartMenu.dll+0x93868` (`notificationqueuemanager.cpp(173)`, `HRESULT 0x800705A4 = ERROR_INVALID_THREAD_ID`, branched from `StartMenu.dll+0x7aaf8`).
+- `NotificationQueueManager::vtable[3]` (`StartMenu.dll+0x7aae0`) verifies `GetCurrentThreadId() == this->m_dwThreadId` (`[r4, #0x14]`, captured in its constructor at `StartMenu.dll+0x7a880`), which mismatched `tid=104` because `NotificationQueueManager` was constructed on a worker thread. Investigating why `NotificationQueueManager` is constructed off-thread (or why `tid=104` invokes it directly rather than marshaling) is the next step toward first `UIXRender` `Draw*` / `Present`.

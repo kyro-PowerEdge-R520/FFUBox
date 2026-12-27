@@ -151,6 +151,7 @@ private:
     std::unordered_map<uint64_t, PendingMsg> pending_by_caller_;
     std::unordered_map<GuestAddr, PageClientState> page_clients_;
     std::unordered_map<GuestAddr, SessionClientState> session_clients_;
+    std::unordered_map<GuestAddr, std::vector<GuestAddr>> object_collections_;
     std::unordered_map<std::string, uint32_t> slot_log_counts_;
 };
 
