@@ -1878,6 +1878,18 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         return static_cast<NtStatus>(0xC0000148u); // STATUS_NOT_SAME_OBJECT
     });
 
+    RegisterSyscall("NtQueryDirectoryFile", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        // NTSTATUS NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine,
+        //   PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock [arg4], PVOID FileInformation, ...)
+        const GuestAddr iosb = ReadSyscallArg(ctx, 4);
+        const NtStatus kNoMoreFiles = static_cast<NtStatus>(0x80000006u); // STATUS_NO_MORE_FILES
+        if (iosb != 0) {
+            arena.WriteValue(iosb, static_cast<uint32_t>(kNoMoreFiles));
+            arena.WriteValue(iosb + 4u, static_cast<uint32_t>(0));
+        }
+        return kNoMoreFiles;
+    });
+
     RegisterSyscall("NtQueryInformationFile", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
         const uint32_t h = ReadSyscallArg(ctx, 0);
         const GuestAddr buf_ptr = ReadSyscallArg(ctx, 2);

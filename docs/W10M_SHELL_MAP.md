@@ -1181,3 +1181,28 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
   1. **Synthesize 1 `PHONELEGACY` / `SL81WITHOUTWNS` tile in `TileDataModelStream`** (checking if legacy activators bypass `StateRepository` `AppInfo` RPC in `VEEventDispatcher.dll+0x1c3a8`), **or**
   2. **Intercept `Windows.Internal.StateRepository.TileDataLayer.AppInfo`** (via `RoGetActivationFactory` HLE in `CoreUiHle`) so a `MODERNAPP` synthetic tile materializes without `sechost.dll` RPC.
 
+
+---
+
+## 44. Phase 5C.34 — `StateRepoAppInfoStatics`, `CoreUIAnonymousStream`, `StartItemContainer`, and `NtQueryDirectoryFile`
+
+### 1. Root-Cause Investigation & Fixes
+- **Phase 5C.34a (`1c8cbe0`) — End-to-End Synthetic Tile Materialization Pipeline** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp), [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp)):
+  - Disassembled `VEEventDispatcher.dll!ApplicationActivator::Parse` (`+0x1f2f4`), `+0x1befc`, and `+0x1c3a8`, confirming `ParseApplicationUserModelId` success (`MODERNAPP`) activates `Windows.Internal.StateRepository.TileDataLayer.AppInfo` via `RoGetActivationFactory` and calls `AppInfoStatics::vtable[6]` (`+0x1c494`).
+  - Hooked `combase.dll!RoGetActivationFactory` (intercepting `Windows.Internal.StateRepository.TileDataLayer.AppInfo` -> `StateRepoAppInfoStatics` with `vtable[6]` zeroing its 8 out-params and returning `S_OK`, falling through to real `combase.dll` for all other classes) and serialized 1 valid `MODERNAPP` tile (`Microsoft.WindowsStore_8wekyb3d8bbwe!App`) in `TileDataModelStream`.
+  - Cleared `0xE0464645` on `tid=152` by hooking `CoreMessaging.dll!CoreUICreateAnonymousStream` (`UIXRender.dll+0x486a0` cross-thread property-change sender from non-UIX worker threads) and dispatching `CoreUIAnonymousStream::vtable[3]` onto the target `ICoreUI` queue (`handler_id=260`).
+  - Cleared `tid=148` null-dereference at `StartMenu.dll+0x51632` (`entrypointprovider.cpp`) and `+0xa600c` by returning a `StartItemContainer` (`type=3`, `vtable[10]` `Advise`, `vtable[16]` `GetItems` -> parent `IObjectCollection`) when `IObjectCollection::GetAt` queries `{FCB7B76C-94E6-44E1-93D0-B9C8F3FD2CFF}` on a leaf `CTile`. `StartMenu.dll+0x7e8e4 -> 0x7e148` then materialized the tile, opened `TileCache_6_0_Header.bin` / `TileCache_6_0_Data.bin`, posted 17 `CoreUIAnonymousStream` updates (`UIXRender.dll+0x45fd8`) to `handler_id=260`, and woke `tid=104` via `NtSetEvent(0x64C)`.
+- **Phase 5C.34b — `NtQueryDirectoryFile` (`SSN=0x0035`) & `CoreUIAnonymousStream` Tracing** ([nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp), [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Implemented `NtQueryDirectoryFile` (`STATUS_NO_MORE_FILES = 0x80000006` in `IoStatusBlock` and return value), restoring `unimpl_nt=0`.
+  - Confirmed `TileDataModelSvc_4B6C::vtable[12]` (`StartMenu.dll+0xb9974`) takes an in/out struct pointer (must not be zeroed) and logged the 17 `CoreUIAnonymousStream` messages (`UIXRender.dll+0x45fd8` -> `0x46028` cross-thread `PropertyChanged` callbacks targeting `handler_id=260` on `tid=104`).
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=1928`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0xe0554958`, `syscalls=7316`, `unimpl_nt=0`, `win32k=9`, `modules=101`, `threads=13`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=8`, `Msgs enqueued/dispatched=320/296`, `vtable[28]=388`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all `nonZero=no`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+
+### 3. Next Blocker
+- Although `tid=148` materializes our synthetic tile (`StartMenu.dll+0x7e8e4 -> 0x7e148 -> 0x59b6c`, creating `TileCache_6_0_Header.bin` / `TileCache_6_0_Data.bin`) and enqueues 17 `CoreUIAnonymousStream` updates (`UIXRender.dll+0x45fd8`) to `handler_id=260`, `tid=104` remains inside its startup `Run #278` callback after waking from `NtWaitForSingleObject(0x64C)` (`24` queued messages undispatched) and still hits `StartPage.uix (1380, 61)` (`0xE0554958`). Next sprint should verify whether `StartPage.uix` reads `EmptyQuickLaunch` / `Tiles` from a UI-thread-mirrored list updated by `handler_id=260` (requiring `0x7fb21000`'s `handler_id=260` queue to drain before `StartPage.uix` evaluates `0x3fe4`) or whether `InKidZone` / another `StartPage.uix` rule is mutating `Panorama.Panes` before `0x411f`.
+
+

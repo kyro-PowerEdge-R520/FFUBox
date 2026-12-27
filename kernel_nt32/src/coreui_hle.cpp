@@ -1551,6 +1551,19 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             }
         }
         if (found) {
+            uint32_t w0 = 0, w1 = 0, w2 = 0;
+            if (copy_va != 0 && msg_size >= 12) {
+                tc.Arena().ReadValue(copy_va + 0, w0);
+                tc.Arena().ReadValue(copy_va + 4, w1);
+                tc.Arena().ReadValue(copy_va + 8, w2);
+            }
+            {
+                std::ostringstream oss;
+                oss << "[HLE-COM]   -> CoreUIAnonymousStream::vtable[3] enqueue target_id=0x"
+                    << std::hex << target_id << " w0=0x" << w0 << " w1=0x" << w1
+                    << " w2=" << kernel_->SymbolizeAddress(w2 & ~1u);
+                Logger::Instance().Log(LogTag::THUNK, oss.str());
+            }
             QueuedTask task;
             task.target_coreui = target.owner_coreui;
             task.target_handler_id = target.handler_id;
