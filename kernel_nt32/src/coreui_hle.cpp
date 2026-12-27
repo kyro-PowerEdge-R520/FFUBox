@@ -402,6 +402,51 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         return;
     }
 
+    if (std::strcmp(tag, "IAgileReference") == 0 && slot == 3) {
+        // IAgileReference::Resolve(this [r0], riid [r1], ppv [r2])
+        // Because our HLE RoGetAgileReference bypasses RPCSS cross-apartment STA proxies
+        // and hands out the raw pUnk, a non-agile STA object (like StartMenu's
+        // NotificationQueueManager, constructed on its STA worker thread) may later fail
+        // its GetCurrentThreadId() == m_dwThreadId ([pUnk+0x14]) check on the resolving
+        // UI thread. When resolving cross-thread, rebind m_dwThreadId to the resolving
+        // thread if the object is NotificationQueueManager and its +0x14 matches owner_tid.
+        GuestAddr p_unk = 0;
+        uint32_t owner_tid = 0;
+        tc.Arena().ReadValue(this_va + 4u, p_unk);
+        tc.Arena().ReadValue(this_va + 8u, owner_tid);
+        uint32_t caller_tid = 0;
+        if (tc.Cpu().tpidrurw != 0) {
+            tc.Arena().ReadValue(tc.Cpu().tpidrurw + 0x24u, caller_tid);
+        }
+        if (p_unk != 0 && owner_tid != 0 && caller_tid != 0 && caller_tid != owner_tid) {
+            GuestAddr vtbl_va = 0;
+            uint32_t stored_tid = 0;
+            if (tc.Arena().ReadValue(p_unk, vtbl_va) &&
+                tc.Arena().ReadValue(p_unk + 0x14u, stored_tid) &&
+                stored_tid == owner_tid && vtbl_va != 0) {
+                GuestAddr slot3_fn = 0;
+                tc.Arena().ReadValue(vtbl_va + 0x0Cu, slot3_fn);
+                const std::string vtbl_sym = kernel_->SymbolizeAddress(vtbl_va);
+                const std::string slot3_sym = kernel_->SymbolizeAddress(slot3_fn & ~1u);
+                if (vtbl_sym.rfind("StartMenu.dll+", 0) == 0 &&
+                    slot3_sym == "StartMenu.dll+0x7aae0") {
+                    tc.Arena().WriteValue(p_unk + 0x14u, caller_tid);
+                    std::ostringstream oss;
+                    oss << "[HLE-COM] IAgileReference::Resolve STA handoff pUnk=0x"
+                        << std::hex << p_unk << " (" << vtbl_sym << ") tid "
+                        << std::dec << owner_tid << " -> " << caller_tid;
+                    Logger::Instance().Log(LogTag::THUNK, oss.str());
+                    std::fprintf(stderr, "  %s\n", oss.str().c_str());
+                }
+            }
+        }
+        // Tail-call kAgileResolveVa with orig_lr in r3 so pUnk->QueryInterface(pUnk, riid, ppv)
+        // returns directly to orig_lr.
+        tc.Cpu().r[3] = tc.Cpu().Lr();
+        tc.Cpu().SetLr(kAgileResolveVa | 1u);
+        return;
+    }
+
     if (is_coreui) {
         if (slot == 3) {
             // ICoreUI::vtable[3](this, &out_helper_obj)
@@ -897,6 +942,72 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             tc.SetReturnU32(S_OK);
             return;
         }
+        if (slot == 6) {
+            // CoreUIPageClient::vtable[6](this) (UIXMobile.dll+0x15156): NavigatingToReady after cb_fn4.
+            // Now enqueue cb_fn3 (OnNavigatedTo) behind any UIX tasks posted during cb_fn4.
+            GuestAddr owner_coreui = 0;
+            GuestAddr listener = 0;
+            GuestAddr cb_fn3 = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                auto it = page_clients_.find(this_va);
+                if (it != page_clients_.end() && it->second.cb_fn3 != 0) {
+                    owner_coreui = it->second.owner_coreui;
+                    listener = it->second.listener;
+                    cb_fn3 = it->second.cb_fn3;
+                    it->second.cb_fn3 = 0;
+                }
+            }
+            if (owner_coreui != 0 && listener != 0 && cb_fn3 != 0) {
+                QueuedTask t;
+                t.target_coreui = owner_coreui;
+                t.target_handler_id = 0;
+                t.callback_fn = cb_fn3 & ~1u;
+                t.callback_ctx = listener;
+                t.buf_va = 0;
+                t.msg_size = 0;
+                EnqueueTask(t);
+                std::ostringstream oss;
+                oss << "[HLE-COM]   -> CoreUIPageClient::vtable[6] enqueued cb_fn3="
+                    << kernel_->SymbolizeAddress(cb_fn3) << " (S_OK)";
+                Logger::Instance().Log(LogTag::THUNK, oss.str());
+            }
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 7) {
+            // CoreUIPageClient::vtable[7](this) (UIXMobile.dll+0x151fe): PageLoadedReady after cb_fn5.
+            // Now enqueue cb_fn4 (OnNavigatingTo) behind any UIX init tasks posted during cb_fn5.
+            GuestAddr owner_coreui = 0;
+            GuestAddr listener = 0;
+            GuestAddr cb_fn4 = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                auto it = page_clients_.find(this_va);
+                if (it != page_clients_.end() && it->second.cb_fn4 != 0) {
+                    owner_coreui = it->second.owner_coreui;
+                    listener = it->second.listener;
+                    cb_fn4 = it->second.cb_fn4;
+                    it->second.cb_fn4 = 0;
+                }
+            }
+            if (owner_coreui != 0 && listener != 0 && cb_fn4 != 0) {
+                QueuedTask t;
+                t.target_coreui = owner_coreui;
+                t.target_handler_id = 0;
+                t.callback_fn = cb_fn4 & ~1u;
+                t.callback_ctx = listener;
+                t.buf_va = 0;
+                t.msg_size = 0;
+                EnqueueTask(t);
+                std::ostringstream oss;
+                oss << "[HLE-COM]   -> CoreUIPageClient::vtable[7] enqueued cb_fn4="
+                    << kernel_->SymbolizeAddress(cb_fn4) << " (S_OK)";
+                Logger::Instance().Log(LogTag::THUNK, oss.str());
+            }
+            tc.SetReturnU32(S_OK);
+            return;
+        }
         if (slot == 13) {
             // CoreUIPageClient::vtable[13](this, &out_user_data) (UIXMobile.dll+0x173fe)
             GuestAddr ud = 0;
@@ -1159,18 +1270,22 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             tc.Arena().ReadValue(cb_vtbl + 12u, cb_fn3);
         }
         if (owner_coreui != 0 && listener != 0) {
-            const GuestAddr fns[3] = {cb_fn5, cb_fn4, cb_fn3};
-            for (GuestAddr fn : fns) {
-                if (fn != 0) {
-                    QueuedTask t;
-                    t.target_coreui = owner_coreui;
-                    t.target_handler_id = 0;
-                    t.callback_fn = fn & ~1u;
-                    t.callback_ctx = listener;
-                    t.buf_va = 0;
-                    t.msg_size = 0;
-                    EnqueueTask(t);
-                }
+            if (pending_page != 0) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                auto& pst = page_clients_[pending_page];
+                pst.owner_coreui = owner_coreui;
+                pst.cb_fn4 = cb_fn4;
+                pst.cb_fn3 = cb_fn3;
+            }
+            if (cb_fn5 != 0) {
+                QueuedTask t;
+                t.target_coreui = owner_coreui;
+                t.target_handler_id = 0;
+                t.callback_fn = cb_fn5 & ~1u;
+                t.callback_ctx = listener;
+                t.buf_va = 0;
+                t.msg_size = 0;
+                EnqueueTask(t);
             }
         }
         std::ostringstream oss;
@@ -1506,11 +1621,6 @@ GuestAddr CoreUiHle::MakeFakeComObject(const char* tag, uint32_t num_slots) {
             arena_->WriteValue(vtbl_va + slot * 4u, dispatch_loop_va_ | 1u);
             continue;
         }
-        if (std::strcmp(tag, "IAgileReference") == 0 && slot == 3) {
-            // IAgileReference::Resolve(this, riid, ppv) -> tail-call pUnk->QueryInterface(riid, ppv)
-            arena_->WriteValue(vtbl_va + slot * 4u, kAgileResolveVa | 1u);
-            continue;
-        }
         const std::string sym = std::string(tag) + "_slot" + std::to_string(slot);
         thunks_->RegisterThunkAndGetId(
             "hle_com.dll", sym, [this, tag, slot](ThunkCallContext& tc) {
@@ -1545,12 +1655,13 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
     }
     dispatch_loop_va_ = kDispatchLoopVa;
 
-    // Phase 5C.18: Emit Thumb-2 stubs for IAgileReference::Resolve and RoGetAgileReference AddRef.
-    // kAgileResolveVa: [this+4] = pUnk; tail-calls pUnk->QueryInterface(pUnk, riid, ppv).
+    // Phase 5C.18/5C.30: Emit Thumb-2 stubs for IAgileReference::Resolve and RoGetAgileReference AddRef.
+    // kAgileResolveVa: r3 = orig_lr, [r0+4] = pUnk; restores LR and tail-calls pUnk->QueryInterface(pUnk, riid, ppv).
     {
         const uint16_t resolve_hw[14] = {
+            0x469Eu, // mov  lr, r3
             0x6840u, // ldr  r0, [r0, #4]
-            0xB118u, // cbz  r0, +0x0C
+            0xB118u, // cbz  r0, +0x0C  (-> 0x0E)
             0x6803u, // ldr  r3, [r0, #0]
             0x681Bu, // ldr  r3, [r3, #0]
             0x4718u, // bx   r3
@@ -1559,7 +1670,6 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
             0x6010u, // str  r0, [r2, #0]
             0x4801u, // ldr  r0, [pc, #4]  -> 0x18 (E_POINTER)
             0x4770u, // bx   lr
-            0xBF00u, // nop
             0xBF00u, // nop
             0x4003u, // .word E_POINTER (low)
             0x8000u, // .word E_POINTER (high)
@@ -1614,6 +1724,11 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
 
         const GuestAddr fake = MakeFakeComObject("IAgileReference", 4);
         tc.Arena().WriteValue(fake + 4u, p_unk);
+        uint32_t owner_tid = 0;
+        if (tc.Cpu().tpidrurw != 0) {
+            tc.Arena().ReadValue(tc.Cpu().tpidrurw + 0x24u, owner_tid);
+        }
+        tc.Arena().WriteValue(fake + 8u, owner_tid);
         tc.Arena().WriteValue(pp_agile, fake);
 
         std::ostringstream oss;

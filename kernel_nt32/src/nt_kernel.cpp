@@ -3986,9 +3986,15 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
 
     RegisterSyscall("NtRaiseException", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
         const GuestAddr exc_rec_ptr = ReadSyscallArg(ctx, 0);
+        const GuestAddr ctx_rec_ptr = ReadSyscallArg(ctx, 1);
+        const uint32_t first_chance = ReadSyscallArg(ctx, 2);
+        uint32_t exc_code = 0;
+        uint32_t exc_flags = 0;
+        GuestAddr exc_addr = 0;
         if (exc_rec_ptr != 0) {
-            uint32_t exc_code = 0;
             arena.ReadValue(exc_rec_ptr, exc_code);
+            arena.ReadValue(exc_rec_ptr + 4u, exc_flags);
+            arena.ReadValue(exc_rec_ptr + 12u, exc_addr);
             // DBG_PRINTEXCEPTION_C (0x40010006) or DBG_PRINTEXCEPTION_WIDE_C (0x4001000A)
             if (exc_code == 0x40010006u || exc_code == 0x4001000Au) {
                 uint32_t info0 = 0; // length in chars (including NUL)
@@ -4016,7 +4022,38 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
                 return STATUS_SUCCESS;
             }
         }
-        return STATUS_NOT_IMPLEMENTED;
+        {
+            std::ostringstream oss;
+            oss << "NtRaiseException(code=0x" << std::hex << exc_code
+                << ", flags=0x" << exc_flags
+                << ", addr=0x" << exc_addr << " (" << SymbolizeAddress(exc_addr) << ")"
+                << ", ctx=0x" << ctx_rec_ptr
+                << ", first_chance=" << std::dec << first_chance
+                << ", lr=" << SymbolizeAddress(ctx.Lr()) << ")";
+            Logger::Instance().Log(LogTag::SYSCALL, oss.str());
+            std::fprintf(stderr, "  [SYSCALL] %s\n", oss.str().c_str());
+        }
+        // Dump symbolized stack return addresses to pinpoint the throw site.
+        for (uint32_t off = 0; off < 0x400u; off += 4u) {
+            uint32_t w = 0;
+            if (arena.ReadValue(ctx.Sp() + off, w) && (w & 1u) && w >= 0x10000u && w < 0x7F000000u) {
+                const std::string sym = SymbolizeAddress(w & ~1u);
+                if (sym.find('+') != std::string::npos &&
+                    sym.rfind("ntdll.dll+", 0) != 0 &&
+                    sym.rfind("KERNELBASE.dll+", 0) != 0 &&
+                    sym.rfind("kernelbase.dll+", 0) != 0) {
+                    std::ostringstream s;
+                    s << "  RaiseExc stack[+0x" << std::hex << off << "] = " << sym;
+                    Logger::Instance().Log(LogTag::SYSCALL, s.str());
+                    std::fprintf(stderr, "  [SYSCALL] %s\n", s.str().c_str());
+                }
+            }
+        }
+        // Unhandled exception: terminate cleanly instead of returning STATUS_NOT_IMPLEMENTED
+        // (which causes ntdll!RtlRaiseException -> RtlRaiseStatus infinite recursion).
+        exit_code_.store(exc_code ? exc_code : 0xC0000001u, std::memory_order_release);
+        RequestStopAll();
+        return STATUS_SUCCESS;
     });
 }
 

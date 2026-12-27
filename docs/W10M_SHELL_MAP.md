@@ -1043,3 +1043,31 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 ### 3. Next Blocker
 - `tid=104` exited via `NtRaiseHardError(0xF06D7363)` (unhandled C++ exception `0xE06D7363`) thrown at `StartMenu.dll+0x93868` (`notificationqueuemanager.cpp(173)`, `HRESULT 0x800705A4 = ERROR_INVALID_THREAD_ID`, branched from `StartMenu.dll+0x7aaf8`).
 - `NotificationQueueManager::vtable[3]` (`StartMenu.dll+0x7aae0`) verifies `GetCurrentThreadId() == this->m_dwThreadId` (`[r4, #0x14]`, captured in its constructor at `StartMenu.dll+0x7a880`), which mismatched `tid=104` because `NotificationQueueManager` was constructed on a worker thread. Investigating why `NotificationQueueManager` is constructed off-thread (or why `tid=104` invokes it directly rather than marshaling) is the next step toward first `UIXRender` `Draw*` / `Present`.
+
+
+---
+
+## 40. Phase 5C.30 — `NotificationQueueManager` STA Handoff, `NtRaiseException` Clean Halt, and `CoreUIPageClient` Lifecycle Ordering
+
+### 1. Root-Cause Fixes (5 Fix-Build-Run Iterations)
+- **Iteration 1 — `NotificationQueueManager` STA Thread-ID Mismatch (`ERROR_INVALID_THREAD_ID` / `0x800705A4`)** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Disassembly of `StartMenu.dll` confirmed the exact ownership chain: `StartMenu.dll+0x81a48` runs on background STA worker `tid=136`, constructs `NotificationQueueManager` (`StartMenu.dll+0x8281c -> 0x82868 -> 0x7a7c0`, capturing `m_dwThreadId = 136` at `[this+0x14]`), wraps it with `RoGetAgileReference` (`StartMenu.dll+0x827f8`), signals `tid=104`, and sleeps in `CoWaitForMultipleObjects`.
+  - Because our HLE `RoGetAgileReference` / `IAgileReference::Resolve` bypasses RPCSS cross-apartment STA marshaling and hands out the raw `pUnk`, `tid=104` invoked `NotificationQueueManager::vtable[3]` (`StartMenu.dll+0x7aae0`) directly on `tid=104` and threw `0x800705A4`.
+  - Recorded `owner_tid` (from `TEB+0x24`) on the fake `IAgileReference` object (`[fake+8]`), routed `IAgileReference::Resolve` (`slot 3`) through `HandleICoreUiSlot` before tail-calling `kAgileResolveVa` (`mov lr, r3` + `pUnk->QueryInterface`), and rebound `NotificationQueueManager::m_dwThreadId` (`[pUnk+0x14]`) from `owner_tid` to `caller_tid` on cross-thread resolve.
+  - Cleared `NtRaiseHardError(0xF06D7363)` completely: `StartHost.exe` loaded its 100th module (`werapiexthost.dll`), sent two shared render buffers (`0xd90` and `0xd0c` bytes) from `UIXn.dll` to `UIXRender.dll`, and reached `res://StartMenu!StartPage.uix` / `res://UIXMobile!Panorama.uix`.
+- **Iterations 2–3 — `NtRaiseException` Infinite Recursion & `0xE0554958` UIX Markup Error Diagnostics** ([nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp)):
+  - `NtRaiseException` previously returned `STATUS_NOT_IMPLEMENTED` (`0xC0000002`) for all non-`OutputDebugString` exceptions, causing `ntdll!RtlRaiseException` to recurse via `RtlRaiseStatus` until stack overflow (`VA=0xeffffc`).
+  - Added `EXCEPTION_RECORD` + symbolized stack-frame logging and clean termination via `RequestStopAll()` in `NtRaiseException`, surfacing the exact next blocker: `UIXn.dll+0xa6ef8` intentionally raises `0xE0554958` (`EXCEPTION_NONCONTINUABLE`, `"UIX"`), triggered by a Splash Markup Error in `res://StartMenu!StartPage.uix (1380, 61)`: `Null-reference while attempting a 'Property Set' of 'CustomAnimationPlaying' on a null instance` (stack: `Panorama.uix (2324,105) -> Panorama.uix (363,16) -> StartPage.uix (1380,61)`).
+- **Iterations 4–5 — `CoreUIPageClient` Asynchronous Lifecycle Handshake** ([coreui_hle.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/coreui_hle.h), [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Changed `CoreUISessionClient::vtable[6]` (`Commit`) from firing `cb_fn5`/`cb_fn4`/`cb_fn3` back-to-back in one batch to the proper staged handshake: `Commit` enqueues `cb_fn5` (`OnPageLoaded`), `CoreUIPageClient::vtable[7]` (`UIXMobile.dll+0x151fe`) enqueues `cb_fn4` (`OnNavigatingTo`), and `CoreUIPageClient::vtable[6]` (`UIXMobile.dll+0x15156`) enqueues `cb_fn3` (`OnNavigatedTo`).
+  - Verified `CoreUIPageClient::vtable[7]` fires after `StartPage.uix` loads and enqueues `cb_fn4`, confirming the null `PageAnimationContext` occurs during `StartPage.uix` / `Panorama.uix` initial layout before `cb_fn4` completes.
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=2001`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0xe0554958` (`Watchdog timeout: no`), `syscalls=7658`, `unimpl_nt=0`, `win32k=9`, `modules=100`, `threads=12`.
+- **CoreUiHle**: `ICoreUI=3`, `Handlers=8`, `Msgs enqueued=303`, `vtable[28]=380`.
+- **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all `nonZero=no`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+
+### 3. Next Blocker
+- `UIXn.dll` raises fatal Splash Markup Error `0xE0554958` at `res://StartMenu!StartPage.uix (1380, 61)` (`Null-reference while attempting a 'Property Set' of 'CustomAnimationPlaying' on a null instance`) from `UIXMobile!Panorama.uix (2324,105) -> (363,16)`.
+- `CustomAnimationPlaying` is a property on `UIXMobile!PageAnimationContext` (`RealPageAnimationContext` / `FakePageAnimationContext` in `UIXMobile!Page.uix`). Next sprint should inspect why `StartPage.uix`'s `PageAnimationContext` binding is null (including `CoreUISessionClient::vtable[38]` at `UIXMobile.dll+0x17186` returning an uninitialized `bool*` and `Page.uix` -> `StartPage.uix` property binding) to clear `0xE0554958` and reach first `UIXRender` `CreateRenderTargetView` / `ClearRTV` / `Draw*` / `Present`.

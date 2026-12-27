@@ -100,8 +100,11 @@ private:
 
     struct PageClientState {
         uint32_t page_id = 0;
-        GuestAddr user_data = 0; // Page* (from vtable[14], returned by vtable[13])
-        GuestAddr listener = 0;  // Page+0x20 COM callback interface (from vtable[3])
+        GuestAddr user_data = 0;    // Page* (from vtable[14], returned by vtable[13])
+        GuestAddr listener = 0;     // Page+0x20 COM callback interface (from vtable[3])
+        GuestAddr owner_coreui = 0; // ICoreUI dispatcher for page lifecycle callbacks
+        GuestAddr cb_fn4 = 0;       // OnNavigatingTo (enqueued on vtable[6] PageReady)
+        GuestAddr cb_fn3 = 0;       // OnNavigatedTo (enqueued on vtable[7] NavigatingReady)
     };
 
     struct SessionClientState {
