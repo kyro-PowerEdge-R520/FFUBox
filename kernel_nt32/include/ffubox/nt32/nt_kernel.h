@@ -288,7 +288,14 @@ private:
     std::unordered_map<std::string, bool> overlay_reg_keys_;
     std::unordered_map<std::string, OverlayRegValue> overlay_reg_values_;
 
+    struct MappedDataViewInfo {
+        GuestAddr base = 0;
+        uint32_t size = 0;
+        bool is_file_backed = false;
+    };
+
     std::vector<MappedImageInfo> mapped_images_;
+    std::vector<MappedDataViewInfo> mapped_data_views_;
     HleExportPatcher hle_patcher_;
     Win32kSubsystem win32k_;
 

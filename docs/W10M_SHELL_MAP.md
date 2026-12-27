@@ -844,3 +844,30 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 - **CoreUiHle**: `ICoreUI=3`, `Handlers=8`, `Msgs enqueued/dispatched=284/283` (+10/+9), `vtable[28]=338`.
 - **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all zero-filled), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
 - **Unimplemented syscalls / COM / WinRT**: `0` NT unimpls, `0` win32k unimpls, `0` new `CoCreateInstance` or WinRT activation misses.
+
+---
+
+## 33. Phase 5C.22 — `NtQueryVirtualMemory(MemoryRegionInformation)` & `UIXMobileRes.DLL.mui` Unblock
+
+### 1. Problem
+- In Phase 5C.21, `SplashStrings.uix (37, 28)` called `LoadStringW(uixmobileres.dll, 20000)`. `ntdll` mapped `\??\C:\Windows\System32\en-US\UIXMobileRes.DLL.mui` as a data section via `NtCreateSection(image=no)` + `NtMapViewOfSection` and queried `NtQueryVirtualMemory(addr, class=0x3 /* MemoryRegionInformation */, len=0x14)`. Because class `3` returned `STATUS_INVALID_PARAMETER` (`0xC000000D`), `ntdll` unmapped the `.mui` file and aborted `StartHost.exe` with `0xf0554958`.
+
+### 2. Implementation
+- [nt_kernel.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/nt_kernel.h) & [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp):
+  - Added `MappedDataViewInfo { base, size, is_file_backed }` tracking (`mapped_data_views_`) in `NtMapViewOfSection` for data section views.
+  - Implemented `NtQueryVirtualMemory` class `3` (`MemoryRegionInformation`, 20-byte `MEMORY_REGION_INFORMATION` struct):
+    - Returns `0xC0000004` (`STATUS_INFO_LENGTH_MISMATCH`) if `buf_len < 0x14` or `buf_addr == 0`.
+    - Resolves `AllocationBase`, `AllocationProtect`, `RegionType` (`0x4` `MappedImage` for loader/`mapped_images_`, `0x2` `MappedDataFile` for file-backed data views like `.mui`, `0x8` `MappedPageFile` for pagefile views, `0x1` `Private` for private pages), `RegionSize`, and `CommitSize`.
+    - Writes `0x14` to `*ReturnLength` (if non-null) and returns `STATUS_SUCCESS`.
+
+### 3. Results (`test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=902`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0` (15s watchdog timeout — no UIX abort!), `syscalls=6962` (+3648), `unimpl_nt=0`, `win32k=9`, `modules=97` (+1), `threads=6`.
+- **`UIXMobileRes.DLL.mui` / `DefaultPage` progress**:
+  - `en-US\UIXMobileRes.DLL.mui` loaded cleanly (`NtQueryVirtualMemory(class=0x3)` succeeded 30+ times across `.mui` and mapped regions), unblocking `SplashStrings.uix` and full `DefaultPage` UIX instantiation (`UIXMobileRes.DLL`, `UIXMobileAssets1440x2560.DLL`, `ShellControls.DLL`, `ShellFrameRes.DLL`, `ShellControlsAssets1440x2560.DLL`, `Persona.DLL`, `XmlLite.dll` all loaded).
+  - `StartMenu.dll` progressed into tile layout initialization (`TileDataModelSvc_4661::vtable[8]`, `TileDataModelObj::vtable[6]/[10]`, `TileDataModelSubObj::vtable[3]/[2]`, and `startuiwinrthelpers.dll!startlayoutinitializationstatics.cpp(113)` checking optional `LayoutModification.xml`).
+  - Render thread (`tid=108`) entered its active vsync/frame polling loop (`IDXGISwapChain::GetFrameStatistics` [slot 16] -> `GetLastPresentCount` [slot 17] -> `ICoreUI_PopDispatchTask`) until the 15s watchdog fired.
+- **CoreUiHle**: `ICoreUI=3`, `Handlers=8`, `Msgs enqueued/dispatched=290/287` (+6/+4), `vtable[28]=1013` (+675).
+- **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all zero-filled), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+- **Unimplemented syscalls / COM / WinRT**: `0` NT unimpls, `0` win32k unimpls, `0` new `CoCreateInstance` or WinRT activation misses.
+- **Next blocker**: `UIXRender` render thread (`tid=108`) is polling `IDXGISwapChain` slots 16/17 (`GetFrameStatistics` / `GetLastPresentCount`) and `ICoreUI_PopDispatchTask` without issuing `CreateRenderTargetView` / `ClearRenderTargetView` / `Draw*` / `Present` yet — either waiting on a frame/dirty-tree trigger or `GetFrameStatistics`/`GetLastPresentCount` return values or `TileDataModel` layout completion.

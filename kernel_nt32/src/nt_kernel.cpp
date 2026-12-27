@@ -1135,6 +1135,74 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
                 << ", class=0x" << info_class << ", len=0x" << buf_len << ")";
             Logger::Instance().Log(LogTag::SYSCALL, oss.str());
         }
+        if (info_class == 3) { // MemoryRegionInformation
+            if (buf_len < 0x14u || buf_addr == 0) {
+                return 0xC0000004u; // STATUS_INFO_LENGTH_MISMATCH
+            }
+            struct MemoryRegionInformation32 {
+                uint32_t AllocationBase;
+                uint32_t AllocationProtect;
+                uint32_t RegionType;
+                uint32_t RegionSize;
+                uint32_t CommitSize;
+            } mri{};
+            GuestAddr mod_base = 0;
+            uint32_t mod_size = 0;
+            bool found = false;
+            if (loader_.FindModuleContaining(query_addr, mod_base, mod_size)) {
+                mri.AllocationBase = mod_base;
+                mri.AllocationProtect = PAGE_EXECUTE_READ;
+                mri.RegionType = 0x4u; // MappedImage
+                mri.RegionSize = mod_size;
+                mri.CommitSize = mod_size;
+                found = true;
+            }
+            if (!found) {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                for (const auto& img : mapped_images_) {
+                    if (query_addr >= img.base && query_addr < img.base + img.size) {
+                        mri.AllocationBase = img.base;
+                        mri.AllocationProtect = PAGE_EXECUTE_READ;
+                        mri.RegionType = 0x4u; // MappedImage
+                        mri.RegionSize = img.size;
+                        mri.CommitSize = img.size;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    for (const auto& view : mapped_data_views_) {
+                        if (query_addr >= view.base && query_addr < view.base + view.size) {
+                            mri.AllocationBase = view.base;
+                            mri.AllocationProtect = PAGE_READWRITE;
+                            mri.RegionType = view.is_file_backed ? 0x2u /*MappedDataFile*/ : 0x8u /*MappedPageFile*/;
+                            mri.RegionSize = view.size;
+                            mri.CommitSize = view.size;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!found) {
+                const GuestAddr page_base = query_addr & ~kGuestPageMask;
+                const PageFlags flags = arena.GetPageFlags(page_base);
+                if ((flags & (kPageCommitted | kPageReserved)) == 0) {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                mri.AllocationBase = page_base & ~(kNtAllocGranularity - 1u);
+                mri.AllocationProtect = PAGE_READWRITE;
+                mri.RegionType = 0x1u; // Private
+                mri.RegionSize = kGuestPageSize;
+                mri.CommitSize = (flags & kPageCommitted) ? kGuestPageSize : 0u;
+            }
+            arena.Write(buf_addr, &mri, sizeof(mri));
+            if (ret_len_addr) {
+                const uint32_t rl = sizeof(mri);
+                arena.WriteValue(ret_len_addr, rl);
+            }
+            return STATUS_SUCCESS;
+        }
         if (info_class == 6 && buf_len >= 12 && buf_addr != 0) { // MemoryImageInformation
             GuestAddr mod_base = 0;
             uint32_t mod_size = 0;
@@ -2954,6 +3022,10 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
                 arena.ReserveAndCommit(base + 0x100000u, 0x10000u, kPageRead | kPageWrite);
                 arena.WriteDirect(base + 0x100000u, srv_table, sizeof(srv_table));
             }
+        }
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            mapped_data_views_.push_back(MappedDataViewInfo{base, sz, !sec->file_bytes.empty()});
         }
         arena.WriteValue(base_ptr_addr, base);
         if (view_size_ptr) arena.WriteValue(view_size_ptr, sz);
