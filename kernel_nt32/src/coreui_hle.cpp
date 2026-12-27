@@ -1468,15 +1468,32 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
     if (std::strcmp(tag, "TileDataModelSvc_4661") == 0 && slot == 5) {
         // TileDataModelSvc_4661::vtable[5](this, GUID by_value [r1,r2,r3,sp+0], IStream** ppStream [sp+4])
         // Called from VEEventDispatcher.dll!VE_GetAllTilesInViewFastMarshal (+0x16f70),
-        // followed by SHCORE.dll!IStream_Read(pStream, &tileCount, 4).
+        // followed by SHCORE.dll!IStream_Read(pStream, &tileCount, 4) and per-tile deserializer (+0x230ac):
+        //   16B GUID, 4B field_10, 4B field_14, 4x IStream_ReadStr (uint16_t cch + cch*2 WCHARs),
+        //   3x (uint32_t blob_len + blob_len bytes).
+        // Note: serializing tileCount=1 passes VE_GetAllTilesInViewFastMarshal,
+        // VE_MaterializeApplicationActivator (7-token colon-delimited MODERNAPP:... string in str4),
+        // and ParseApplicationUserModelId (AUMID in str1..str3), but subsequently calls
+        // sechost.dll RPC for StateRepository AppInfo lookup, failing with RPC_S_INVALID_BINDING (0x6a6)
+        // and raising FailFast 0xE0464645 before UIX StartPage.uix loads. Keep tileCount=0 until
+        // StateRepository / AppInfo HLE is in place.
         const GuestAddr out_ptr = tc.ReadArgU32(5);
         const GuestAddr fake = MakeFakeComObject("TileDataModelStream", 16);
+        {
+            StreamState st;
+            auto append_u32 = [&](uint32_t v) {
+                for (int i = 0; i < 4; ++i) st.data.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+            };
+            append_u32(0u); // tileCount = 0
+            std::lock_guard<std::mutex> lk(mutex_);
+            streams_[fake] = std::move(st);
+        }
         if (out_ptr != 0) {
             tc.Arena().WriteValue(out_ptr, fake);
         }
         std::ostringstream oss;
         oss << "[HLE-COM]   -> TileDataModelSvc_4661::vtable[5] created fake TileDataModelStream=0x"
-            << std::hex << fake << " -> *0x" << out_ptr << " (S_OK)";
+            << std::hex << fake << " (tileCount=0) -> *0x" << out_ptr << " (S_OK)";
         Logger::Instance().Log(LogTag::THUNK, oss.str());
         std::fprintf(stderr, "  %s\n", oss.str().c_str());
         tc.SetReturnU32(S_OK);
@@ -1485,14 +1502,23 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
 
     if (std::strcmp(tag, "TileDataModelStream") == 0 && slot == 3) {
         // ISequentialStream::Read(this [r0], void* pv [r1], ULONG cb [r2], ULONG* pcbRead [r3])
-        // Zero-fill pv (e.g. tileCount = 0) and report all cb bytes read so SHCORE!IStream_Read succeeds.
         const GuestAddr pv = a1;
         const uint32_t cb = a2;
         const GuestAddr pcb_read = a3;
         if (pv != 0 && cb > 0) {
-            const uint32_t to_zero = (cb > 65536u) ? 65536u : cb;
-            std::vector<uint8_t> zeros(to_zero, 0);
-            tc.Arena().Write(pv, zeros.data(), to_zero);
+            const uint32_t to_write = (cb > 65536u) ? 65536u : cb;
+            std::vector<uint8_t> buf(to_write, 0);
+            {
+                std::lock_guard<std::mutex> lk(mutex_);
+                auto it = streams_.find(this_va);
+                if (it != streams_.end() && it->second.pos < it->second.data.size()) {
+                    const size_t avail = it->second.data.size() - it->second.pos;
+                    const size_t n = (to_write < avail) ? to_write : avail;
+                    std::memcpy(buf.data(), it->second.data.data() + it->second.pos, n);
+                    it->second.pos += n;
+                }
+            }
+            tc.Arena().Write(pv, buf.data(), to_write);
         }
         if (pcb_read != 0) {
             tc.Arena().WriteValue(pcb_read, cb);

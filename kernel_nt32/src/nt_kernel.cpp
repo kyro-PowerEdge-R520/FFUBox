@@ -1864,6 +1864,20 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         return STATUS_SUCCESS;
     });
 
+    RegisterSyscall("NtCompareObjects", [this](CpuContext& ctx, GuestArena&) -> NtStatus {
+        const uint32_t h1 = ReadSyscallArg(ctx, 0);
+        const uint32_t h2 = ReadSyscallArg(ctx, 1);
+        if (h1 == h2) {
+            return STATUS_SUCCESS;
+        }
+        auto o1 = LookupHandle(h1);
+        auto o2 = LookupHandle(h2);
+        if (o1 && o2 && o1.get() == o2.get()) {
+            return STATUS_SUCCESS;
+        }
+        return static_cast<NtStatus>(0xC0000148u); // STATUS_NOT_SAME_OBJECT
+    });
+
     RegisterSyscall("NtQueryInformationFile", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
         const uint32_t h = ReadSyscallArg(ctx, 0);
         const GuestAddr buf_ptr = ReadSyscallArg(ctx, 2);

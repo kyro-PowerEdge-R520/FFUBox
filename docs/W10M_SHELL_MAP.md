@@ -1103,3 +1103,32 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 ### 3. Next Blocker
 - With all 19 `UIXMobile.dll` COM calls handled and the full `CoreUIPageClient` lifecycle (`OnPageLoaded -> OnNavigatingTo -> OnNavigatedTo`) completing cleanly, `res://StartMenu!StartPage.uix (1380, 61)` (`EvaluateIsPanoramaMoving` setting `PageAnimationContext.CustomAnimationPlaying = IsPanoramaMoving`, called from `UIXMobile!Panorama.uix (2324, 105) -> (363, 16)`) still encounters a null `PageAnimationContext`.
 - UIB inspection of `StartMenu.dll` (`StartPage.uix` / `Main.uix`) and `UIXMobile.dll` (`Page.uix` / `PopupControl.uix`) confirmed `PageAnimationContext` is pure UIX markup (not native C++), and `StartPage.uix` has `EmptyQuickLaunch` + `ConnectToPageAnimationContext` while `TileDataModelStream::vtable[3]` currently returns `0` tiles (`tileCount = 0`). Next sprint should inspect `StartMenu!Main.uix#DefaultPage` -> `StartPage.uix` UIB bindings (and whether `EmptyQuickLaunch == true` triggers `Panorama` pane switching before `ConnectToPageAnimationContext` runs, or whether synthesizing a minimal tile in `TileDataModelStream` avoids premature `Panorama` animation) to clear `0xE0554958` and let `UIXRender` reach first `CreateRenderTargetView` / `ClearRTV` / `Draw*` / `Present`.
+
+
+---
+
+## 42. Phase 5C.32 — `TileDataModelStream` Wire Format, `NtCompareObjects`, and StateRepository RPC Finding
+
+### 1. Root-Cause Investigation & Fixes (5 Fix-Build-Run Iterations)
+- **Iteration 1 — Disassembled `VEEventDispatcher.dll!VE_GetAllTilesInViewFastMarshal` (`+0x16f5c..+0x172b0`), tile deserializer (`+0x230ac`), and `SHCORE.dll!IStream_ReadStr` (`+0x16c14`)** ([coreui_hle.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/coreui_hle.h), [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Mapped the exact binary wire format of `TileDataModelStream`: `uint32_t tileCount`, followed per tile by `16B GUID`, `uint32_t field_10`, `uint32_t field_14`, 4x `IStream_ReadStr` (`uint16_t cch` + `cch * 2` UTF-16LE bytes), and 3x `(uint32_t blob_len + blob_len bytes)`.
+  - Added per-object `StreamState` (`data` + `pos`) to `CoreUiHle` and serialized 1 minimal dummy tile (48B), which exposed `NtCompareObjects` (`SSN=0x0095`, `unimpl_nt=1`) and a WIL exception at `VEEventDispatcher.dll+0x19858` (`0x80070490` `ERROR_NOT_FOUND` on empty `str4`).
+- **Iteration 2 — `NtCompareObjects` Syscall + Non-Empty `str1..str3`** ([nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp), [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Implemented `NtCompareObjects` (`SSN=0x0095`, returning `STATUS_SUCCESS` when handles or underlying `KernelHandleObject` pointers match, else `STATUS_NOT_SAME_OBJECT = 0xC0000148`), restoring `unimpl_nt=0`.
+  - Verified `[r0 + 0x88]` in `VEEventDispatcher.dll+0x19810` maps to `str4` (`[tile + 0x8c]` via interface offset `+0x14`).
+- **Iteration 3 — Populated `str4` (Activator Stream)** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Cleared `VEEventDispatcher.dll+0x19858`; execution advanced into `VE_MaterializeApplicationActivator` (`+0x16be0` -> `+0x17830` -> `+0x1f2f4`).
+- **Iteration 4 — Disassembled `ApplicationActivator::Parse` (`+0x1f2f4`) and Tokenizer (`+0x1e1f8`)** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Decoded the 7-token colon-delimited (`':'`, escaped by `'\\'`) activator string format: `MODERNAPP:<t1>:<t2>:<t3>:<t4>:{GUID}:<flag>` (also accepts `PHONELEGACY` / `SL81WITHOUTWNS`).
+  - Cleared `VE_MaterializeApplicationActivator` (`+0x16d20`); execution advanced to `VEEventDispatcher.dll+0x1bbe6` (`+0x1befc`, calling `ParseApplicationUserModelId`).
+- **Iteration 5 — Valid AUMID (`Microsoft.WindowsStore_8wekyb3d8bbwe!App`)** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Passed `ParseApplicationUserModelId` (`+0x1befc` returned `ERROR_SUCCESS`), advancing into `VEEventDispatcher.dll+0x1c3a8`, which queries StateRepository (`Windows.Internal.StateRepository.TileDataLayer.AppInfo`) via `sechost.dll` RPC and fails with `RPC_S_INVALID_BINDING` (`0x6a6`), triggering `RaiseFailFastException(0xE0464645)` on `tid=152` before `StartPage.uix` loads.
+  - Retained `StreamState` + `NtCompareObjects` and reset `TileDataModelStream` to `tileCount = 0` so `StartHost.exe` does not regress before `StartPage.uix` (`modules=100`, `syscalls=7471`).
+
+### 2. Results & Regression Status
+- `StartHost.exe` (with `tileCount=1` synthetic tile): `terminated=yes`, `exit=0xe0464645`, `syscalls=4230`, `unimpl_nt=0`, `win32k=9`, `modules=97`, `threads=12`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all `nonZero=no`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+
+### 3. Next Blocker
+- Synthesizing tiles in `TileDataModelStream` requires intercepting `Windows.Internal.StateRepository.TileDataLayer.AppInfo` (to avoid `sechost.dll` `0x6a6` `RPC_S_INVALID_BINDING`).
+- Alternatively (and more directly for clearing `StartPage.uix (1380, 61)`), inspect `UIXMobile.dll` (`Page.uix` / `PopupControl.uix`: `RealPageAnimationContext`, `FakePageAnimationContext`, `InternalPageLoaded`) and `StartMenu.dll` (`Main.uix#DefaultPage` -> `StartPage.uix` `ConnectToPageAnimationContext`) to see why `PageAnimationContext` is still null when `Panorama.uix (2324, 105) -> (363, 16) -> StartPage.uix (1380, 61)` evaluates `EvaluateIsPanoramaMoving`.
