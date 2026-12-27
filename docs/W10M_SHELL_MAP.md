@@ -699,3 +699,30 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
   - **CoreUiHle**: `ICoreUI=2`, `Handlers=8`, `Msgs enqueued/dispatched=230/230`, `vtable[28]=952`.
   - **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all zero-filled), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `Blend/DS/RS/Samp=4/1/1/1`.
   - **Unimplemented syscalls**: `0` NT unimpls, `0` win32k unimpls.
+
+
+
+## 28. Phase 5C.16 — `TileDataModelSvc_4661::vtable[8]` Out-Pointer (`TileDataModelObj`)
+
+### 1. ARM32 ABI Analysis (`StartMenu.dll`)
+- **`TileDataModelSvc_4661::vtable[8]`** (`+0x83502..0x8351a`, `+0x85016..0x8502e`, `+0x83594..0x835aa`):
+  - Signature: `HRESULT __stdcall vtable[8](void* this, GUID guid_by_value, IOut** ppOut)`.
+  - ARM32 AAPCS layout: `r0 = this`, `r1..r3` + `[sp+0]` (`arg 4`) = 16-byte `GUID` passed by value, and `[sp+4]` (`arg 5`, `tc.ReadArgU32(5)`) = `ppOut`.
+  - At `+0x85044`, the caller passes `*ppOut` to `+0x84c5c` (which stores it at `[wrapper+0x60]` and calls `AddRef`), then calls `+0x84998`, which loads `[r4, #0x60]` at `+0x849b0` and invokes `out_obj->vtable[6](out_obj, prop_key, &local_out)` at `+0x849bc`. When `vtable[6]` leaves `*local_out == 0`, `+0x849c6` branches to `+0x849e8` and returns `0x80070490` (`ERROR_NOT_FOUND`), which the caller handles gracefully.
+- **`TileDataModelSvc_4B6C::vtable[12]`** (`+0xb9960..0xb998a`):
+  - Wrapper thunk at `+0xb9960` loads `this = **((r0+4))` into `r0` and calls `vtable[12](this)` (`[vtable+0x30]`) with 0 additional arguments (no out-pointer; `a1/a2` in the log were stale caller registers).
+
+### 2. Implementation & Results
+- [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp): Implemented `TileDataModelSvc_4661::vtable[8]` to read `out_ptr = tc.ReadArgU32(5)`, allocate a 32-slot fake COM object `TileDataModelObj` via `MakeFakeComObject` (with `QueryInterface` returning `this` and `S_OK`), write it to `*out_ptr`, and return `S_OK`.
+- Result of one `test_w10m_shell` run:
+  - `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=920`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+  - `StartHost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=6165`, `unimpl_nt=0`, `win32k=9`, `modules=92` (+1: `XmlLite.dll`), `threads=5`.
+  - **`TileDataModelSvc_4661::vtable[8]` & `TileDataModelObj` calls**:
+    - `vtable[8]` created 5 `TileDataModelObj` instances (`lr=StartMenu.dll+0x8351a` on `tid=124`; `+0x85030`, `+0x8421c`, `+0x8475e`, `+0x84d56` on `tid=120`).
+    - Vtable slots invoked on `TileDataModelObj`: `vtable[1]` (`AddRef`), `vtable[2]` (`Release`), `vtable[6]` (`lr=StartMenu.dll+0x849be` / `+0x84a6a`), `vtable[7]` (`lr=StartMenu.dll+0x84bf0`), and `vtable[10]` (`lr=StartMenu.dll+0x82cf4` on `tid=124`).
+  - **`PhoneSharedModelInitialization` (`tid=120`) & next blockers**:
+    - `tid=120` cleared the `StartMenu.dll+0x849b0` NULL read, loaded `XmlLite.dll`, completed its `TileDataModelObj::vtable[6]/[7]` calls, opened `ActivatableClassId\SharedStartModel.StartLayoutInitializationStatics`, and then faulted on a 16-bit read at `VA=0x2` (`PC=0x6a21f20c` = `ntdll.dll+0x1f20c`, `LR=0x6a24827b` = `ntdll.dll+0x4827a`, `R0=0x2`) immediately after `NtQueryInformationToken(class=0x19 /* TokenIntegrityLevel */)` returned stub `STATUS_SUCCESS` without populating `TOKEN_MANDATORY_LABEL.Label.Sid` (`NULL + 2`).
+    - `tid=124` faulted on a 32-bit NULL read (`VA=0x0`) at `PC=0x2432d06` (`StartMenu.dll+0x82d06`, `R0=0x0`) immediately after `TileDataModelObj::vtable[10](this, a1=0x369f7ec, ...)` (`lr=StartMenu.dll+0x82cf4`) returned `S_OK` without populating its out-pointer `*a1`.
+  - **CoreUiHle**: `ICoreUI=2`, `Handlers=8`, `Msgs enqueued/dispatched=230/230`, `vtable[28]=948`.
+  - **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all zero-filled), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `Blend/DS/RS/Samp=4/1/1/1`.
+  - **Unimplemented syscalls**: `0` NT unimpls, `0` win32k unimpls.
