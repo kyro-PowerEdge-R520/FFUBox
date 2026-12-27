@@ -1636,15 +1636,15 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         return;
     }
 
-    if (std::strcmp(tag, "TileDataModelSvc_4661") == 0 && slot == 8) {
-        // TileDataModelSvc_4661::vtable[8](this, GUID by_value [r1,r2,r3,sp+0], IOut** ppOut [sp+4])
+    if (std::strcmp(tag, "TileDataModelSvc_4661") == 0 && (slot == 6 || slot == 8)) {
+        // TileDataModelSvc_4661::vtable[6/8](this, GUID by_value [r1,r2,r3,sp+0], IOut** ppOut [sp+4])
         const GuestAddr out_ptr = tc.ReadArgU32(5);
         const GuestAddr fake = MakeFakeComObject("TileDataModelObj", 32);
         if (out_ptr != 0) {
             tc.Arena().WriteValue(out_ptr, fake);
         }
         std::ostringstream oss;
-        oss << "[HLE-COM]   -> TileDataModelSvc_4661::vtable[8] created fake TileDataModelObj=0x"
+        oss << "[HLE-COM]   -> TileDataModelSvc_4661::vtable[" << slot << "] created fake TileDataModelObj=0x"
             << std::hex << fake << " -> *0x" << out_ptr << " (S_OK)";
         Logger::Instance().Log(LogTag::THUNK, oss.str());
         std::fprintf(stderr, "  %s\n", oss.str().c_str());

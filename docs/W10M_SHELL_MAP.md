@@ -1308,3 +1308,27 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - Immediately after `NtCreateFile("\??\C:\WINDOWS\FONTS\<font>.ttf")`, `dwrite.dll` calls `NtQueryVolumeInformationFile` (currently a no-op stub) and `NtQueryInformationFile` (currently only implements `FileStandardInformation` class `5`), then closes the handle and throws/catches an internal C++ exception (`NtContinue`), causing every font file to be rejected before `NtCreateSection`/`NtMapViewOfSection` and leaving `IDWriteFontCollection` empty (`UIXRender.dll+0x68d54` failfast on `"Segoe UI"`). Next sprint should log/implement the `NtQueryVolumeInformationFile` and `NtQueryInformationFile` info classes `dwrite.dll` queries so `Segoe UI` loads and `UIXRender.dll` reaches its first `ClearRTV`/`Draw*`/`Present`.
+
+
+---
+
+## 49. Phase 5C.39 — `NtQueryInformationFile` / `NtQueryVolumeInformationFile` Font Metadata & `TileDataModelSvc_4661::vtable[6]`
+
+### 1. Root-Cause Investigation & Fixes
+- **Iteration 1 — `NtQueryInformationFile` & `NtQueryVolumeInformationFile` Implementation** ([nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp)):
+  - Implemented `NtQueryInformationFile` with real host `stat` metadata (timestamps converted to Windows `FILETIME`, `st_ino`, `st_size`, allocation size, attributes) and accurate `IoStatusBlock` / `STATUS_BUFFER_OVERFLOW` (`0x80000005`) / `STATUS_INFO_LENGTH_MISMATCH` (`0xC0000004`) handling for `FileBasicInformation` (`4`), `FileStandardInformation` (`5`), `FileInternalInformation` (`6`), `FileEaInformation` (`7`), `FileAccessInformation` (`8`), `FileNameInformation` (`9`), `FilePositionInformation` (`14`), `FileModeInformation` (`16`), `FileAlignmentInformation` (`17`), `FileAllInformation` (`18`), `FileAlternateNameInformation` (`21`), `FileNetworkOpenInformation` (`34`), and `FileAttributeTagInformation` (`35`).
+  - Implemented `NtQueryVolumeInformationFile` for `FileFsVolumeInformation` (`1`), `FileFsSizeInformation` (`3`), `FileFsDeviceInformation` (`4`), `FileFsAttributeInformation` (`5`, `"NTFS"`), and `FileFsFullSizeInformation` (`7`).
+  - `dwrite.dll` now maps all system `.ttf`/`.ttc` fonts via `NtCreateSection` (`ARIAL.TTF`, `CALIBRI.TTF`, `SEGOEUI.TTF`, etc.), completely clearing the `UIXRender.dll+0x68d54` (`"Segoe UI"`) failfast and advancing `StartHost.exe` from `8694` to `9881` syscalls (`Handlers=10`, `Msgs=2552/2532`, `vtable[28]=2681`).
+- **Iteration 2 — `TileDataModelSvc_4661::vtable[6]` Output Pointer** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Diagnosed the new post-font crash on `tid=104`: `Memory fault (read32) at VA=0x0` at `StartMenu.dll+0x5f2a0` (`ldr r3, [r0, #0x64]` -> `vtable[9]` on `NULL`). Narrow disassembly of `StartMenu.dll+0x601d0..+0x60210` showed `StartMenu.dll+0x601fa` calls `TileDataModelSvc_4661::vtable[6](this, GUID by_value, IOut** ppOut [sp+4])` and stores `*ppOut` into `[this+0x64]`.
+  - Extended the `TileDataModelSvc_4661::vtable[8]` handler to also handle `slot == 6`, returning a 32-slot fake `TileDataModelObj` in `*ppOut`.
+  - Eliminated the `StartMenu.dll+0x5f2a0` crash completely: `StartHost.exe` now runs cleanly to the watchdog timeout (`Run returned: true`, `CPU LastError: <none>`) with `19044/18900` `CoreUiHle` messages dispatched and `19055` `vtable[28]` enters.
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=928`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `Watchdog timeout=yes`, `CPU LastError=<none>`, `syscalls=9798`, `unimpl_nt=1` (`NtGetNlsSectionPtr`), `win32k=11`, `modules=103`, `threads=13`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=10`, `Msgs enqueued/dispatched=19044/18900`, `vtable[28]=19055`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all `nonZero=no`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+
+### 3. Next Blocker
+- The UI thread (`tid=104`) now completes initialization without crashing, and the render thread (`tid=120`) wakes up and faults with `Dynarmic ExceptionRaised(12) at PC=0x93004628 LR=0x203912b SP=0x2ebfb40` before issuing `CreateRenderTargetView` / `ClearRTV` / `Draw*` / `Present`. Next sprint should diagnose `tid=120`'s `ExceptionRaised(12)` at `LR=0x203912b` (and implement `NtGetNlsSectionPtr` if needed).

@@ -14,6 +14,7 @@
 #include <map>
 #include <mutex>
 #include <random>
+#include <sys/stat.h>
 #include <thread>
 #include <sstream>
 
@@ -2034,20 +2035,241 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
 
     RegisterSyscall("NtQueryInformationFile", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
         const uint32_t h = ReadSyscallArg(ctx, 0);
+        const GuestAddr io_status_ptr = ReadSyscallArg(ctx, 1);
         const GuestAddr buf_ptr = ReadSyscallArg(ctx, 2);
         const uint32_t len = ReadSyscallArg(ctx, 3);
         const uint32_t info_class = ReadSyscallArg(ctx, 4);
         auto obj = LookupHandle(h);
         if (!obj) return STATUS_INVALID_HANDLE;
-        if (info_class == 5 && len >= 24 && buf_ptr != 0) { // FileStandardInformation
-            uint8_t info[24]{};
-            std::lock_guard<std::mutex> flock(obj->sync_mutex);
-            const uint64_t sz = obj->file_bytes.size();
-            std::memcpy(info + 0, &sz, 8); // AllocationSize
-            std::memcpy(info + 8, &sz, 8); // EndOfFile
-            arena.Write(buf_ptr, info, sizeof(info));
+
+        auto write_iosb = [&](NtStatus st, uint32_t info) {
+            if (io_status_ptr != 0) {
+                arena.WriteValue(io_status_ptr, static_cast<uint32_t>(st));
+                arena.WriteValue(io_status_ptr + 4u, info);
+            }
+        };
+
+        constexpr NtStatus kInfoLengthMismatch = 0xC0000004u;
+        constexpr NtStatus kBufferOverflow     = 0x80000005u;
+
+        if (buf_ptr == 0) {
+            write_iosb(STATUS_INVALID_PARAMETER, 0);
+            return STATUS_INVALID_PARAMETER;
         }
-        return STATUS_SUCCESS;
+
+        const bool is_dir = (obj->kind == KernelHandleObject::Kind::Directory);
+        uint64_t fsize = 0;
+        uint64_t fpos = 0;
+        uint64_t ctime = 132000000000000000ull;
+        uint64_t atime = ctime;
+        uint64_t mtime = ctime;
+        uint64_t ino = static_cast<uint64_t>(h);
+        std::string nt_path;
+        std::string host_path;
+        {
+            std::lock_guard<std::mutex> flock(obj->sync_mutex);
+            fsize = obj->file_bytes.size();
+            fpos = obj->file_pos;
+            nt_path = obj->path_or_key;
+            host_path = obj->host_path;
+        }
+
+        if (!host_path.empty()) {
+            struct stat st{};
+            if (::stat(host_path.c_str(), &st) == 0) {
+                auto unix_to_ft = [](time_t t) -> uint64_t {
+                    if (t <= 0) return 132000000000000000ull;
+                    return static_cast<uint64_t>(t) * 10000000ull + 116444736000000000ull;
+                };
+                ctime = unix_to_ft(st.st_ctime);
+                atime = unix_to_ft(st.st_atime);
+                mtime = unix_to_ft(st.st_mtime);
+                if (st.st_ino != 0) ino = static_cast<uint64_t>(st.st_ino);
+                if (!is_dir && fsize == 0 && st.st_size > 0) {
+                    fsize = static_cast<uint64_t>(st.st_size);
+                }
+            }
+        }
+        const uint64_t alloc_size = is_dir ? 0ull : ((fsize + 4095ull) & ~4095ull);
+        const uint32_t attrs = is_dir ? 0x10u : 0x80u;
+
+        // Volume-relative NT path (strip \??\C: or \DosDevices\C:)
+        auto make_vol_rel = [](const std::string& p) -> std::string {
+            std::string s = p;
+            if (s.size() >= 6 && s.rfind("\\??\\", 0) == 0 && s[5] == ':') {
+                s = s.substr(6);
+            } else if (s.size() >= 14 && s.rfind("\\DosDevices\\", 0) == 0 && s[13] == ':') {
+                s = s.substr(14);
+            }
+            if (s.empty()) s = "\\";
+            return s;
+        };
+
+        auto write_utf16 = [](uint8_t* dst, const std::string& s, uint32_t max_bytes) -> uint32_t {
+            const uint32_t total = static_cast<uint32_t>(s.size() * 2);
+            const uint32_t copy_bytes = std::min(total, max_bytes & ~1u);
+            for (uint32_t i = 0; i < copy_bytes / 2; ++i) {
+                const uint16_t ch = static_cast<uint8_t>(s[i]);
+                std::memcpy(dst + i * 2, &ch, 2);
+            }
+            return copy_bytes;
+        };
+
+        switch (info_class) {
+            case 4: { // FileBasicInformation (40 bytes)
+                if (len < 40) { write_iosb(kInfoLengthMismatch, 0); return kInfoLengthMismatch; }
+                uint8_t info[40]{};
+                std::memcpy(info + 0x00, &ctime, 8);
+                std::memcpy(info + 0x08, &atime, 8);
+                std::memcpy(info + 0x10, &mtime, 8);
+                std::memcpy(info + 0x18, &mtime, 8);
+                std::memcpy(info + 0x20, &attrs, 4);
+                arena.Write(buf_ptr, info, sizeof(info));
+                write_iosb(STATUS_SUCCESS, sizeof(info));
+                return STATUS_SUCCESS;
+            }
+            case 5: { // FileStandardInformation (24 bytes)
+                if (len < 24) { write_iosb(kInfoLengthMismatch, 0); return kInfoLengthMismatch; }
+                uint8_t info[24]{};
+                const uint32_t nlinks = 1;
+                info[0x15] = is_dir ? 1 : 0;
+                std::memcpy(info + 0x00, &alloc_size, 8);
+                std::memcpy(info + 0x08, &fsize, 8);
+                std::memcpy(info + 0x10, &nlinks, 4);
+                arena.Write(buf_ptr, info, sizeof(info));
+                write_iosb(STATUS_SUCCESS, sizeof(info));
+                return STATUS_SUCCESS;
+            }
+            case 6: { // FileInternalInformation (8 bytes)
+                if (len < 8) { write_iosb(kInfoLengthMismatch, 0); return kInfoLengthMismatch; }
+                arena.Write(buf_ptr, &ino, 8);
+                write_iosb(STATUS_SUCCESS, 8);
+                return STATUS_SUCCESS;
+            }
+            case 7: { // FileEaInformation (4 bytes)
+                if (len < 4) { write_iosb(kInfoLengthMismatch, 0); return kInfoLengthMismatch; }
+                const uint32_t ea = 0;
+                arena.Write(buf_ptr, &ea, 4);
+                write_iosb(STATUS_SUCCESS, 4);
+                return STATUS_SUCCESS;
+            }
+            case 8: { // FileAccessInformation (4 bytes)
+                if (len < 4) { write_iosb(kInfoLengthMismatch, 0); return kInfoLengthMismatch; }
+                const uint32_t access = 0x00120089u; // FILE_GENERIC_READ
+                arena.Write(buf_ptr, &access, 4);
+                write_iosb(STATUS_SUCCESS, 4);
+                return STATUS_SUCCESS;
+            }
+            case 9:   // FileNameInformation
+            case 21: { // FileAlternateNameInformation
+                if (len < 4) { write_iosb(kInfoLengthMismatch, 0); return kInfoLengthMismatch; }
+                const std::string rel = make_vol_rel(nt_path);
+                const uint32_t name_bytes = static_cast<uint32_t>(rel.size() * 2);
+                const uint32_t total = 4u + name_bytes;
+                const uint32_t out_len = std::min(len, total);
+                std::vector<uint8_t> info(out_len, 0);
+                std::memcpy(info.data(), &name_bytes, 4);
+                if (out_len > 4) {
+                    write_utf16(info.data() + 4, rel, out_len - 4);
+                }
+                arena.Write(buf_ptr, info.data(), out_len);
+                const NtStatus st = (len < total) ? kBufferOverflow : STATUS_SUCCESS;
+                write_iosb(st, out_len);
+                return st;
+            }
+            case 14: { // FilePositionInformation (8 bytes)
+                if (len < 8) { write_iosb(kInfoLengthMismatch, 0); return kInfoLengthMismatch; }
+                arena.Write(buf_ptr, &fpos, 8);
+                write_iosb(STATUS_SUCCESS, 8);
+                return STATUS_SUCCESS;
+            }
+            case 16: { // FileModeInformation (4 bytes)
+                if (len < 4) { write_iosb(kInfoLengthMismatch, 0); return kInfoLengthMismatch; }
+                const uint32_t mode = 0x20u; // FILE_SYNCHRONOUS_IO_NONALERT
+                arena.Write(buf_ptr, &mode, 4);
+                write_iosb(STATUS_SUCCESS, 4);
+                return STATUS_SUCCESS;
+            }
+            case 17: { // FileAlignmentInformation (4 bytes)
+                if (len < 4) { write_iosb(kInfoLengthMismatch, 0); return kInfoLengthMismatch; }
+                const uint32_t align = 0;
+                arena.Write(buf_ptr, &align, 4);
+                write_iosb(STATUS_SUCCESS, 4);
+                return STATUS_SUCCESS;
+            }
+            case 18: { // FileAllInformation (0x64 + name_bytes)
+                if (len < 0x64) { write_iosb(kInfoLengthMismatch, 0); return kInfoLengthMismatch; }
+                const std::string rel = make_vol_rel(nt_path);
+                const uint32_t name_bytes = static_cast<uint32_t>(rel.size() * 2);
+                const uint32_t total = 0x64u + name_bytes;
+                const uint32_t out_len = std::min(len, total);
+                std::vector<uint8_t> info(out_len, 0);
+                // BasicInformation (0x00..0x27)
+                std::memcpy(info.data() + 0x00, &ctime, 8);
+                std::memcpy(info.data() + 0x08, &atime, 8);
+                std::memcpy(info.data() + 0x10, &mtime, 8);
+                std::memcpy(info.data() + 0x18, &mtime, 8);
+                std::memcpy(info.data() + 0x20, &attrs, 4);
+                // StandardInformation (0x28..0x3F)
+                const uint32_t nlinks = 1;
+                std::memcpy(info.data() + 0x28, &alloc_size, 8);
+                std::memcpy(info.data() + 0x30, &fsize, 8);
+                std::memcpy(info.data() + 0x38, &nlinks, 4);
+                info[0x3D] = is_dir ? 1 : 0;
+                // InternalInformation (0x40..0x47)
+                std::memcpy(info.data() + 0x40, &ino, 8);
+                // EaInformation (0x48..0x4B) = 0
+                // AccessInformation (0x4C..0x4F)
+                const uint32_t access = 0x00120089u;
+                std::memcpy(info.data() + 0x4C, &access, 4);
+                // PositionInformation (0x50..0x57)
+                std::memcpy(info.data() + 0x50, &fpos, 8);
+                // ModeInformation (0x58..0x5B)
+                const uint32_t mode = 0x20u;
+                std::memcpy(info.data() + 0x58, &mode, 4);
+                // AlignmentInformation (0x5C..0x5F) = 0
+                // NameInformation (0x60..)
+                std::memcpy(info.data() + 0x60, &name_bytes, 4);
+                if (out_len > 0x64) {
+                    write_utf16(info.data() + 0x64, rel, out_len - 0x64);
+                }
+                arena.Write(buf_ptr, info.data(), out_len);
+                const NtStatus st = (len < total) ? kBufferOverflow : STATUS_SUCCESS;
+                write_iosb(st, out_len);
+                return st;
+            }
+            case 34: { // FileNetworkOpenInformation (56 bytes)
+                if (len < 56) { write_iosb(kInfoLengthMismatch, 0); return kInfoLengthMismatch; }
+                uint8_t info[56]{};
+                std::memcpy(info + 0x00, &ctime, 8);
+                std::memcpy(info + 0x08, &atime, 8);
+                std::memcpy(info + 0x10, &mtime, 8);
+                std::memcpy(info + 0x18, &mtime, 8);
+                std::memcpy(info + 0x20, &alloc_size, 8);
+                std::memcpy(info + 0x28, &fsize, 8);
+                std::memcpy(info + 0x30, &attrs, 4);
+                arena.Write(buf_ptr, info, sizeof(info));
+                write_iosb(STATUS_SUCCESS, sizeof(info));
+                return STATUS_SUCCESS;
+            }
+            case 35: { // FileAttributeTagInformation (8 bytes)
+                if (len < 8) { write_iosb(kInfoLengthMismatch, 0); return kInfoLengthMismatch; }
+                uint8_t info[8]{};
+                std::memcpy(info + 0x00, &attrs, 4);
+                arena.Write(buf_ptr, info, sizeof(info));
+                write_iosb(STATUS_SUCCESS, sizeof(info));
+                return STATUS_SUCCESS;
+            }
+            default: {
+                std::ostringstream oss;
+                oss << "  NtQueryInformationFile(h=0x" << std::hex << h
+                    << ", class=" << std::dec << info_class
+                    << ", len=" << len << ") [UNHANDLED]";
+                Logger::Instance().Log(LogTag::SYSCALL, oss.str());
+                write_iosb(STATUS_SUCCESS, 0);
+                return STATUS_SUCCESS;
+            }
+        }
     });
 
     RegisterSyscall("NtSetInformationFile", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
@@ -2115,8 +2337,132 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         return status;
     });
 
-    RegisterSyscall("NtQueryVolumeInformationFile", [](CpuContext&, GuestArena&) -> NtStatus {
-        return STATUS_SUCCESS;
+    RegisterSyscall("NtQueryVolumeInformationFile", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const uint32_t h = ReadSyscallArg(ctx, 0);
+        const GuestAddr io_status_ptr = ReadSyscallArg(ctx, 1);
+        const GuestAddr buf_ptr = ReadSyscallArg(ctx, 2);
+        const uint32_t len = ReadSyscallArg(ctx, 3);
+        const uint32_t fs_class = ReadSyscallArg(ctx, 4);
+        auto obj = LookupHandle(h);
+        if (!obj) return STATUS_INVALID_HANDLE;
+
+        auto write_iosb = [&](NtStatus st, uint32_t info) {
+            if (io_status_ptr != 0) {
+                arena.WriteValue(io_status_ptr, static_cast<uint32_t>(st));
+                arena.WriteValue(io_status_ptr + 4u, info);
+            }
+        };
+
+        constexpr NtStatus kInfoLengthMismatch = 0xC0000004u;
+        constexpr NtStatus kBufferOverflow     = 0x80000005u;
+
+        if (buf_ptr == 0) {
+            write_iosb(STATUS_INVALID_PARAMETER, 0);
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        switch (fs_class) {
+            case 1: { // FileFsVolumeInformation (18 + label_bytes)
+                if (len < 18) { write_iosb(kInfoLengthMismatch, 0); return kInfoLengthMismatch; }
+                const std::string label = "MainOS";
+                const uint32_t label_bytes = static_cast<uint32_t>(label.size() * 2);
+                const uint32_t total = 18u + label_bytes;
+                const uint32_t out_len = std::min(len, total);
+                std::vector<uint8_t> info(out_len, 0);
+                const uint64_t vtime = 132000000000000000ull;
+                const uint32_t serial = 0x46465531u; // "FFU1"
+                std::memcpy(info.data() + 0x00, &vtime, 8);
+                std::memcpy(info.data() + 0x08, &serial, 4);
+                std::memcpy(info.data() + 0x0C, &label_bytes, 4);
+                info[0x10] = 0; // SupportsObjects
+                if (out_len > 18) {
+                    const uint32_t copy_bytes = std::min(label_bytes, (out_len - 18u) & ~1u);
+                    for (uint32_t i = 0; i < copy_bytes / 2; ++i) {
+                        const uint16_t ch = static_cast<uint8_t>(label[i]);
+                        std::memcpy(info.data() + 18 + i * 2, &ch, 2);
+                    }
+                }
+                arena.Write(buf_ptr, info.data(), out_len);
+                const NtStatus st = (len < total) ? kBufferOverflow : STATUS_SUCCESS;
+                write_iosb(st, out_len);
+                return st;
+            }
+            case 3: { // FileFsSizeInformation (24 bytes)
+                if (len < 24) { write_iosb(kInfoLengthMismatch, 0); return kInfoLengthMismatch; }
+                uint8_t info[24]{};
+                const uint64_t total_au = 0x400000ull;
+                const uint64_t avail_au = 0x200000ull;
+                const uint32_t spau = 8;
+                const uint32_t bps = 512;
+                std::memcpy(info + 0x00, &total_au, 8);
+                std::memcpy(info + 0x08, &avail_au, 8);
+                std::memcpy(info + 0x10, &spau, 4);
+                std::memcpy(info + 0x14, &bps, 4);
+                arena.Write(buf_ptr, info, sizeof(info));
+                write_iosb(STATUS_SUCCESS, sizeof(info));
+                return STATUS_SUCCESS;
+            }
+            case 4: { // FileFsDeviceInformation (8 bytes)
+                if (len < 8) { write_iosb(kInfoLengthMismatch, 0); return kInfoLengthMismatch; }
+                uint8_t info[8]{};
+                const uint32_t dev_type = 0x00000007u; // FILE_DEVICE_DISK
+                const uint32_t chars = 0x00000020u;    // FILE_DEVICE_IS_MOUNTED
+                std::memcpy(info + 0x00, &dev_type, 4);
+                std::memcpy(info + 0x04, &chars, 4);
+                arena.Write(buf_ptr, info, sizeof(info));
+                write_iosb(STATUS_SUCCESS, sizeof(info));
+                return STATUS_SUCCESS;
+            }
+            case 5: { // FileFsAttributeInformation (12 + fsname_bytes)
+                if (len < 12) { write_iosb(kInfoLengthMismatch, 0); return kInfoLengthMismatch; }
+                const std::string fsname = "NTFS";
+                const uint32_t fsname_bytes = static_cast<uint32_t>(fsname.size() * 2);
+                const uint32_t total = 12u + fsname_bytes;
+                const uint32_t out_len = std::min(len, total);
+                std::vector<uint8_t> info(out_len, 0);
+                const uint32_t fs_attrs = 0x0000000Fu;
+                const uint32_t max_comp = 255;
+                std::memcpy(info.data() + 0x00, &fs_attrs, 4);
+                std::memcpy(info.data() + 0x04, &max_comp, 4);
+                std::memcpy(info.data() + 0x08, &fsname_bytes, 4);
+                if (out_len > 12) {
+                    const uint32_t copy_bytes = std::min(fsname_bytes, (out_len - 12u) & ~1u);
+                    for (uint32_t i = 0; i < copy_bytes / 2; ++i) {
+                        const uint16_t ch = static_cast<uint8_t>(fsname[i]);
+                        std::memcpy(info.data() + 12 + i * 2, &ch, 2);
+                    }
+                }
+                arena.Write(buf_ptr, info.data(), out_len);
+                const NtStatus st = (len < total) ? kBufferOverflow : STATUS_SUCCESS;
+                write_iosb(st, out_len);
+                return st;
+            }
+            case 7: { // FileFsFullSizeInformation (32 bytes)
+                if (len < 32) { write_iosb(kInfoLengthMismatch, 0); return kInfoLengthMismatch; }
+                uint8_t info[32]{};
+                const uint64_t total_au = 0x400000ull;
+                const uint64_t avail_au = 0x200000ull;
+                const uint32_t spau = 8;
+                const uint32_t bps = 512;
+                std::memcpy(info + 0x00, &total_au, 8);
+                std::memcpy(info + 0x08, &avail_au, 8);
+                std::memcpy(info + 0x10, &avail_au, 8);
+                std::memcpy(info + 0x18, &spau, 4);
+                std::memcpy(info + 0x1C, &bps, 4);
+                arena.Write(buf_ptr, info, sizeof(info));
+                write_iosb(STATUS_SUCCESS, sizeof(info));
+                return STATUS_SUCCESS;
+            }
+            default: {
+                std::ostringstream oss;
+                oss << "  NtQueryVolumeInformationFile(h=0x" << std::hex << h
+                    << ", class=" << std::dec << fs_class
+                    << ", len=" << len << ") [UNHANDLED]";
+                Logger::Instance().Log(LogTag::SYSCALL, oss.str());
+                write_iosb(STATUS_SUCCESS, 0);
+                return STATUS_SUCCESS;
+            }
+        }
     });
 
     // --- Sync / Process ---
