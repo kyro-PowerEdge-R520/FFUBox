@@ -780,3 +780,29 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 - **CoreUiHle**: `ICoreUI=3` (+1), `Handlers=8`, `Msgs enqueued/dispatched=274/274` (+44), `vtable[28]=321`.
 - **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all zero-filled), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `Blend/DS/RS/Samp=4/1/1/1`.
 - **Unimplemented syscalls / COM / WinRT**: `0` NT unimpls, `0` win32k unimpls, `0` new `CoCreateInstance` or WinRT activation misses.
+
+
+## 31. Phase 5C.19 — `CoreUISessionClient::vtable[31]` `DestinationToUIMap` Fix
+
+### 1. Root-Cause Analysis (`StartHost.exe`, `UIXMobile.dll`, `StartMenu.dll`)
+- **`tid=104` log inspection**: Immediately before `Error: Directory: No entry for 'res://StartMenu!Main.uix#Frame' found in DestinationToUIMap` at `res://UIXMobile!PageStack.uix (105, 22)`, there were no prior UIX warnings or failed file/registry probes feeding `DestinationToUIMap`. (`NtUserEnumDisplayMonitors` at `StartMenu.dll+0x8db92` -> callback `+0x8d8a0` only checks `GetCurrentDpiInfo` bit `0x4` for `IsSecondaryMonitor` / `GetIsRestrictedToInternalMonitor`.)
+- **Binary analysis**:
+  - `StartHost.exe!wWinMain` (`0x1001400..0x1001428`) passes `FrameUI = L"res://StartMenu!Main.uix#Frame"` at `config[0]` and `InitialDestination = L"Home"` at `config[1]` to `UIXMobile.dll!RunApplication`.
+  - `UIXMobile.dll!RunApplication` (`0x1001ff54`, `0x10020014` -> `0x10020340`) loads `FrameUI` into `AppHost.uix` and saves `L"Home"` in `s_pInitialNavigationRequest` (`0x1003d820`).
+  - On session activation (`UIXMobile.dll+0x183cc`), `UIXMobile.dll` calls `CoreUISessionClient::vtable[31](this, &out_uri)` to query an optional override destination URI. If `*out_uri` is `NULL` or empty (`0x100183f0..0x100183fa`), it branches to `0x1002664c`, which loads `s_pInitialNavigationRequest->pszDestination` (`L"Home"`).
+  - Previously, `CoreUISessionClient::vtable[31]` in [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp) hardcoded `L"res://StartMenu!Main.uix#Frame"`, bypassing the fallback to `L"Home"` and passing the `FrameUI` string into `PageStack.uix` -> `DestinationToUIMap` (which maps destination keys like `"Home"` -> `"res://StartMenu!Main.uix#DefaultPage"`).
+
+### 2. Implementation
+- [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp): Updated `CoreUISessionClient::vtable[31]` to write `0` (`NULL`) to `*a1` and return `S_OK`, allowing `UIXMobile.dll+0x183f2` -> `+0x2664c` to fall back cleanly to `s_pInitialNavigationRequest` (`L"Home"`).
+
+### 3. Results (`test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=920`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=6415` (+3098), `unimpl_nt=0`, `win32k=9`, `modules=92` (`werapiexthost.dll` no longer loaded), `threads=6`, `Watchdog timeout: yes (15s)`, `Final LR = UIXn.dll+0x5d648`.
+- **UIX progress**:
+  - **Cleared `DestinationToUIMap` error completely** (`0` UIX Splash Markup Errors; only the 2 benign `LayoutModification.xml` `0x80070002` `OutputDebugString` messages remain).
+  - `PageStack.uix` resolved `"Home"` -> `res://StartMenu!Main.uix#DefaultPage`, called `CoreUIClientCreate::vtable[12]` (`UIXMobile.dll+0x16534`, creating page client `0x7fb30c00`), configured it via `CoreUIHelper::vtable[15]/[14]/[3]` (`+0x16550`, `+0x16562`, `+0x16c02`), and issued `CoreUISessionClient::vtable[32]` (`+0x173ee`), `vtable[10]` (`+0x17688`, passing page `0x7fb30c00`), and `vtable[6]` (`+0x17112`).
+- **Next blocker**:
+  - After `CoreUISessionClient::vtable[10]`/`vtable[6]` register/push the `"Home"` page (`CoreUIHelper` `0x7fb30c00`), `tid=104` parks in `ICoreUI::vtable[28]` (`PopDispatchTask`, `1001` enters until the 15s watchdog) waiting for the CoreUI server to deliver the page activation/navigation-complete callback on `CoreUIHelper` (`0x7fb30c00` / `UIXMobile.dll+0x16534` callback) while `tid=108` polls `IDXGISwapChain::vtable[16]/[17]`.
+- **CoreUiHle**: `ICoreUI=3`, `Handlers=8`, `Msgs enqueued/dispatched=274/274`, `vtable[28]=1001`.
+- **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all zero-filled), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `Blend/DS/RS/Samp=4/1/1/1`.
+- **Unimplemented syscalls / COM / WinRT**: `0` NT unimpls, `0` win32k unimpls, `0` new `CoCreateInstance` or WinRT activation misses.
