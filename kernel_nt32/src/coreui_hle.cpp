@@ -375,7 +375,8 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             std::strcmp(tag, "IVEEventDispatcher") == 0 ||
             std::strcmp(tag, "TileDataModelSvc_4661") == 0 ||
             std::strcmp(tag, "TileDataModelSvc_4B6C") == 0 ||
-            std::strcmp(tag, "TileDataModelObj") == 0) {
+            std::strcmp(tag, "TileDataModelObj") == 0 ||
+            std::strcmp(tag, "TileDataModelSubObj") == 0) {
             if (a2 != 0) tc.Arena().WriteValue(a2, this_va);
             tc.SetReturnU32(S_OK);
             return;
@@ -1157,6 +1158,22 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         }
         std::ostringstream oss;
         oss << "[HLE-COM]   -> TileDataModelSvc_4661::vtable[8] created fake TileDataModelObj=0x"
+            << std::hex << fake << " -> *0x" << out_ptr << " (S_OK)";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "TileDataModelObj") == 0 && slot == 10) {
+        // TileDataModelObj::vtable[10](this, IOut** ppOut [r1])
+        const GuestAddr out_ptr = a1;
+        const GuestAddr fake = MakeFakeComObject("TileDataModelSubObj", 32);
+        if (out_ptr != 0) {
+            tc.Arena().WriteValue(out_ptr, fake);
+        }
+        std::ostringstream oss;
+        oss << "[HLE-COM]   -> TileDataModelObj::vtable[10] created fake TileDataModelSubObj=0x"
             << std::hex << fake << " -> *0x" << out_ptr << " (S_OK)";
         Logger::Instance().Log(LogTag::THUNK, oss.str());
         std::fprintf(stderr, "  %s\n", oss.str().c_str());

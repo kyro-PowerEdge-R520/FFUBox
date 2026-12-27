@@ -726,3 +726,25 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
   - **CoreUiHle**: `ICoreUI=2`, `Handlers=8`, `Msgs enqueued/dispatched=230/230`, `vtable[28]=948`.
   - **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all zero-filled), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `Blend/DS/RS/Samp=4/1/1/1`.
   - **Unimplemented syscalls**: `0` NT unimpls, `0` win32k unimpls.
+
+
+## 29. Phase 5C.17 — `TokenIntegrityLevel` (`0x19`) & `TileDataModelObj::vtable[10]`
+
+### 1. Changes
+- **`NtQueryInformationToken` (`0x19` `TokenIntegrityLevel`)** ([nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp)):
+  - Populates 20-byte (`0x14`) `TOKEN_MANDATORY_LABEL` + 1-subauthority `SID` (`S-1-16-8192` Medium Integrity: `Sid = buf + 0x08`, `Attributes = 0x00000020` `SE_GROUP_INTEGRITY`, `Revision = 1`, `SubAuthorityCount = 1`, `IdentifierAuthority = {0,0,0,0,0,16}`, `SubAuthority[0] = 0x00002000`).
+  - Returns `STATUS_BUFFER_TOO_SMALL` (`0xC0000023`) with `*ReturnLength = 0x14` when `buf == 0` or `len < 0x14`.
+- **`TileDataModelObj::vtable[10]`** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Disassembly of `StartMenu.dll+0x82cea..0x82d12` confirmed `vtable[10](this, IOut** ppOut [r1])` writes a COM interface pointer to `*a1`, which the caller immediately dereferences to invoke `vtable[3](&local_out2)` at `StartMenu.dll+0x82d10`.
+  - Implemented `TileDataModelObj::vtable[10]` to allocate a 32-slot fake COM object `TileDataModelSubObj` via `MakeFakeComObject` (with `QueryInterface` returning `this` and `S_OK`), write it to `*a1`, and return `S_OK`.
+
+### 2. Results (`test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=920`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=6271` (+106), `unimpl_nt=0`, `win32k=9`, `modules=92`, `threads=5`.
+- **`tid=120` (`StartLayoutInitializationStatics`)**:
+  - Cleared the `TokenIntegrityLevel` NULL-SID crash, executed `StartLayoutInitializationStatics` (probing `\??\C:\data\programdata\microsoft\start\layouts\LayoutModification.xml` -> `0x80070002` logged via `OutputDebugString` at `startlayoutinitializationstatics.cpp(113)`), queried `SharedStartModel.TileGridSizeHelpers`, `\REGISTRY\MACHINE\SOFTWARE\Microsoft\Shell\Start`, and `\REGISTRY\MACHINE\SOFTWARE\Microsoft\Shell\OEM\Start`, completed `TileDataModelObj::vtable[7]`, `TileDataModelSvc_4B6C::vtable[10]`, and `TileDataModelSvc_4661::vtable[8]`, called `CoInitializeSecurity`, mapped `rpcss.dll`, and then hit `__fastfail(7)` (`FAST_FAIL_FATAL_APP_EXIT`, `Dynarmic ExceptionRaised(0)`) at `PC=0x244449c` (`StartMenu.dll+0x9449c`, `LR=StartMenu.dll+0x5778c`).
+- **`tid=124` (`TileDataModelObj::vtable[10]`)**:
+  - Cleared the `StartMenu.dll+0x82d06` NULL read, invoked `TileDataModelSubObj::vtable[3](this=0x7fb2c400, a1=0x369f7e8, lr=StartMenu.dll+0x82d12)` which returned stub `S_OK` leaving `*a1 == 0`, and faulted on a 32-bit NULL read (`VA=0x0`) at `PC=0x2432eb4` (`StartMenu.dll+0x82eb4`, `R1=0x0`).
+- **CoreUiHle**: `ICoreUI=2`, `Handlers=8`, `Msgs enqueued/dispatched=230/230`, `vtable[28]=957`.
+- **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all zero-filled), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `Blend/DS/RS/Samp=4/1/1/1`.
+- **Unimplemented syscalls / COM / WinRT**: `0` NT unimpls, `0` win32k unimpls, no new `CoCreateInstance` or WinRT activation misses.

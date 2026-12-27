@@ -3538,6 +3538,17 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             arena.Write(sid_va, sid, sizeof(sid));
             return STATUS_SUCCESS;
         }
+        if (info_class == 0x19) { // TokenIntegrityLevel -> S-1-16-8192 (Medium Integrity)
+            const uint32_t needed = 0x14u; // TOKEN_MANDATORY_LABEL (8) + SID (12)
+            if (ret_len_ptr) arena.WriteValue(ret_len_ptr, needed);
+            if (buf == 0 || len < needed) return STATUS_BUFFER_TOO_SMALL;
+            const GuestAddr sid_va = buf + 8u;
+            const uint32_t hdr[2]{sid_va, 0x00000020u}; // SE_GROUP_INTEGRITY
+            const uint8_t sid[12]{1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0x00, 0x00};
+            arena.Write(buf, hdr, sizeof(hdr));
+            arena.Write(sid_va, sid, sizeof(sid));
+            return STATUS_SUCCESS;
+        }
         if (ret_len_ptr) {
             const uint32_t zero = 0;
             arena.WriteValue(ret_len_ptr, zero);
