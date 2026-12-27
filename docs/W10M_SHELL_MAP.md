@@ -1283,3 +1283,28 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - When `NtAlpcConnectPort("\BaseNamedObjects\FontCachePort")` fails (with either `0xC0000034` or `0xC0000022`), `dwrite.dll` on `tid=104` calls `NtOpenEvent` -> `NtCreateEvent` -> `NtWaitForSingleObject(0x8e0)` waiting for the FontCache service-ready event, stalling `tid=104` before it can finish font initialization and submit the first UI frame to `UIXRender.dll`. Next sprint should either return `STATUS_PORT_DISCONNECTED` (`0xC0000037`) from `NtAlpcSendWaitReceivePort` on `FontCachePort` (so `dwrite.dll` skips the service-start wait and falls back to local fonts immediately) or signal the FontCache-ready event.
+
+
+---
+
+## 48. Phase 5C.38 — `FontCachePort` Local-Font Fallback & `NtQueryDirectoryFile` Implementation
+
+### 1. Root-Cause Investigation & Fixes
+- **Iteration 1 — `FontCachePort` `STATUS_PORT_DISCONNECTED` Fallback** ([nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp)):
+  - Removed the `NtAlpcConnectPort("\BaseNamedObjects\FontCachePort")` rejection so `dwrite.dll` obtains a connected ALPC port handle (tagged via `obj.path_or_key`), and updated `NtAlpcSendWaitReceivePort` to return `STATUS_PORT_DISCONNECTED` (`0xC0000037`) for `FontCachePort`.
+  - Unblocked `dwrite.dll` immediately: it skipped the `NtWaitForSingleObject` FontCache service-start wait, enumerated `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts`, loaded `msftedit.DLL`, `user32.dll`, and `d2d1.dll` (`103` modules total), and called `IDWriteFontCollection::FindFamilyName("Segoe UI", &index, &exists)` from `UIXRender.dll+0x68d38`.
+  - Narrowly disassembled `UIXRender.dll+0x68d30..+0x68d56` and `DWrite.dll+0xa6f90..+0xa6fee`, confirming the `VA=0x0` write32 fault at `UIXRender.dll+0x68d54` (`str r5, [r5]`) is an intentional failfast because `FindFamilyName("Segoe UI")` returned `S_OK` with `exists == FALSE`.
+  - Traced `exists == FALSE` directly to `NtQueryDirectoryFile` returning a hardcoded `STATUS_NO_MORE_FILES` (`0x80000006`) on every `\??\C:\WINDOWS\FONTS\` query despite all 75 `.ttf`/`.ttc` fonts being present in `profiles/rm1085_10586/rootfs/Windows/Fonts/`.
+- **Iteration 2 — Real `NtQueryDirectoryFile` Implementation** ([nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp)):
+  - Fixed `open_file_common` to record `read_path.string()` in `obj.host_path` for `KernelHandleObject::Kind::Directory` handles (so rootfs directories not yet in overlay are enumerable).
+  - Implemented `NtQueryDirectoryFile` supporting `FileDirectoryInformation` (`1`), `FileFullDirectoryInformation` (`2`), `FileBothDirectoryInformation` (`3`), `FileNamesInformation` (`12`), `FileIdBothDirectoryInformation` (`37`), and `FileIdFullDirectoryInformation` (`38`), with case-insensitive `*`/`?` wildcard matching, `ReturnSingleEntry`, `RestartScan`, and persistent cursor/pattern state on the directory handle.
+  - `dwrite.dll` now discovers and opens every system font file in `\??\C:\WINDOWS\FONTS\` (`VERDANAB.TTF`, `YUGOTHM.TTC`, `SEGOEUI.TTF`, etc.), advancing `StartHost.exe` from `7803` to `8694` syscalls (`+891`).
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=948`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=8694`, `unimpl_nt=0`, `win32k=11`, `modules=103`, `threads=13`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=8`, `Msgs enqueued/dispatched=599/596`, `vtable[28]=711`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all `nonZero=no`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+
+### 3. Next Blocker
+- Immediately after `NtCreateFile("\??\C:\WINDOWS\FONTS\<font>.ttf")`, `dwrite.dll` calls `NtQueryVolumeInformationFile` (currently a no-op stub) and `NtQueryInformationFile` (currently only implements `FileStandardInformation` class `5`), then closes the handle and throws/catches an internal C++ exception (`NtContinue`), causing every font file to be rejected before `NtCreateSection`/`NtMapViewOfSection` and leaving `IDWriteFontCollection` empty (`UIXRender.dll+0x68d54` failfast on `"Segoe UI"`). Next sprint should log/implement the `NtQueryVolumeInformationFile` and `NtQueryInformationFile` info classes `dwrite.dll` queries so `Segoe UI` loads and `UIXRender.dll` reaches its first `ClearRTV`/`Draw*`/`Present`.

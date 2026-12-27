@@ -1563,6 +1563,7 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
                 }
                 if (std::filesystem::is_directory(read_path, ec)) {
                     obj.kind = KernelHandleObject::Kind::Directory;
+                    obj.host_path = read_path.string();
                 } else {
                     obj.kind = KernelHandleObject::Kind::File;
                     if (!want_overwrite) {
@@ -1880,14 +1881,155 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
 
     RegisterSyscall("NtQueryDirectoryFile", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
         // NTSTATUS NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine,
-        //   PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock [arg4], PVOID FileInformation, ...)
+        //   PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock [arg4], PVOID FileInformation [arg5],
+        //   ULONG Length [arg6], FILE_INFORMATION_CLASS FileInformationClass [arg7],
+        //   BOOLEAN ReturnSingleEntry [arg8], PUNICODE_STRING FileName [arg9], BOOLEAN RestartScan [arg10])
+        const uint32_t handle = ReadSyscallArg(ctx, 0);
         const GuestAddr iosb = ReadSyscallArg(ctx, 4);
-        const NtStatus kNoMoreFiles = static_cast<NtStatus>(0x80000006u); // STATUS_NO_MORE_FILES
-        if (iosb != 0) {
-            arena.WriteValue(iosb, static_cast<uint32_t>(kNoMoreFiles));
-            arena.WriteValue(iosb + 4u, static_cast<uint32_t>(0));
+        const GuestAddr buf_ptr = ReadSyscallArg(ctx, 5);
+        const uint32_t buf_len = ReadSyscallArg(ctx, 6);
+        const uint32_t info_class = ReadSyscallArg(ctx, 7);
+        const bool return_single = (ReadSyscallArg(ctx, 8) & 0xFFu) != 0;
+        const GuestAddr pattern_ptr = ReadSyscallArg(ctx, 9);
+        const bool restart_scan = (ReadSyscallArg(ctx, 10) & 0xFFu) != 0;
+
+        constexpr NtStatus kNoMoreFiles    = static_cast<NtStatus>(0x80000006u);
+        constexpr NtStatus kNoSuchFile     = static_cast<NtStatus>(0xC000000Fu);
+        constexpr NtStatus kBufferOverflow = static_cast<NtStatus>(0x80000005u);
+        auto write_iosb = [&](NtStatus st, uint32_t info) {
+            if (iosb != 0) {
+                arena.WriteValue(iosb, static_cast<uint32_t>(st));
+                arena.WriteValue(iosb + 4u, info);
+            }
+        };
+
+        auto obj = LookupHandle(handle);
+        if (!obj || obj->kind != KernelHandleObject::Kind::Directory || obj->host_path.empty()) {
+            write_iosb(kNoMoreFiles, 0);
+            return kNoMoreFiles;
         }
-        return kNoMoreFiles;
+        if (buf_ptr == 0 || buf_len < 16) {
+            write_iosb(STATUS_BUFFER_TOO_SMALL, 0);
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+
+        auto wildcard_match = [](const std::string& pat, const std::string& str) -> bool {
+            if (pat.empty() || pat == "*" || pat == "*.*") return true;
+            size_t p = 0, s = 0, star = std::string::npos, match = 0;
+            while (s < str.size()) {
+                if (p < pat.size() && (pat[p] == '?' || pat[p] == str[s])) {
+                    ++p; ++s;
+                } else if (p < pat.size() && pat[p] == '*') {
+                    star = p++;
+                    match = s;
+                } else if (star != std::string::npos) {
+                    p = star + 1;
+                    s = ++match;
+                } else {
+                    return false;
+                }
+            }
+            while (p < pat.size() && pat[p] == '*') ++p;
+            return p == pat.size();
+        };
+
+        std::lock_guard<std::mutex> flock(obj->sync_mutex);
+        if (restart_scan) {
+            obj->file_pos = 0;
+        }
+        std::string pattern;
+        if (pattern_ptr != 0) {
+            pattern = ToLower(ReadUnicodeString(pattern_ptr));
+            obj->hive_name = pattern; // cache search pattern across calls
+        } else {
+            pattern = obj->hive_name;
+        }
+
+        std::error_code ec;
+        std::vector<std::filesystem::directory_entry> entries;
+        for (const auto& de : std::filesystem::directory_iterator(obj->host_path, ec)) {
+            const std::string name_lower = ToLower(de.path().filename().string());
+            if (wildcard_match(pattern, name_lower)) {
+                entries.push_back(de);
+            }
+        }
+        std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+            return a.path().filename().string() < b.path().filename().string();
+        });
+
+        const bool first_call = (obj->file_pos == 0);
+        if (obj->file_pos >= entries.size()) {
+            const NtStatus st = first_call ? kNoSuchFile : kNoMoreFiles;
+            write_iosb(st, 0);
+            return st;
+        }
+
+        uint32_t hdr_size = 0;
+        switch (info_class) {
+            case 1:  hdr_size = 0x40; break; // FileDirectoryInformation
+            case 2:  hdr_size = 0x44; break; // FileFullDirectoryInformation
+            case 3:  hdr_size = 0x5E; break; // FileBothDirectoryInformation
+            case 12: hdr_size = 0x0C; break; // FileNamesInformation
+            case 37: hdr_size = 0x68; break; // FileIdBothDirectoryInformation
+            case 38: hdr_size = 0x50; break; // FileIdFullDirectoryInformation
+            default:
+                write_iosb(STATUS_INVALID_PARAMETER, 0);
+                return STATUS_INVALID_PARAMETER;
+        }
+
+        std::vector<uint8_t> out(buf_len, 0);
+        uint32_t offset = 0;
+        uint32_t last_entry_off = UINT32_MAX;
+        uint32_t written_count = 0;
+
+        while (obj->file_pos < entries.size()) {
+            const auto& de = entries[obj->file_pos];
+            const std::string fname = de.path().filename().string();
+            const uint32_t name_bytes = static_cast<uint32_t>(fname.size() * 2);
+            const uint32_t entry_size = hdr_size + name_bytes;
+            const uint32_t aligned_off = (offset + 7u) & ~7u;
+            if (aligned_off + entry_size > buf_len) {
+                if (written_count == 0) {
+                    write_iosb(kBufferOverflow, 0);
+                    return kBufferOverflow;
+                }
+                break;
+            }
+            if (last_entry_off != UINT32_MAX) {
+                const uint32_t next_delta = aligned_off - last_entry_off;
+                std::memcpy(out.data() + last_entry_off, &next_delta, 4);
+            }
+            const bool is_dir = de.is_directory(ec);
+            const uint64_t fsize = is_dir ? 0ull : static_cast<uint64_t>(de.file_size(ec));
+            const uint64_t fake_ft = 132000000000000000ull; // ~2019 FILETIME
+            const uint32_t attrs = is_dir ? 0x10u : 0x80u;
+            uint8_t* p = out.data() + aligned_off;
+            if (info_class == 12) {
+                std::memcpy(p + 0x08, &name_bytes, 4);
+            } else {
+                std::memcpy(p + 0x08, &fake_ft, 8);
+                std::memcpy(p + 0x10, &fake_ft, 8);
+                std::memcpy(p + 0x18, &fake_ft, 8);
+                std::memcpy(p + 0x20, &fake_ft, 8);
+                std::memcpy(p + 0x28, &fsize, 8);
+                std::memcpy(p + 0x30, &fsize, 8);
+                std::memcpy(p + 0x38, &attrs, 4);
+                std::memcpy(p + 0x3C, &name_bytes, 4);
+            }
+            for (size_t i = 0; i < fname.size(); ++i) {
+                const uint16_t ch = static_cast<uint8_t>(fname[i]);
+                std::memcpy(p + hdr_size + i * 2, &ch, 2);
+            }
+            last_entry_off = aligned_off;
+            offset = aligned_off + entry_size;
+            ++obj->file_pos;
+            ++written_count;
+            if (return_single) break;
+        }
+
+        arena.Write(buf_ptr, out.data(), offset);
+        write_iosb(STATUS_SUCCESS, offset);
+        return STATUS_SUCCESS;
     });
 
     RegisterSyscall("NtQueryInformationFile", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
@@ -3724,12 +3866,6 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         if (out_handle_ptr == 0) return STATUS_INVALID_PARAMETER;
         const bool is_alpc = (std::strcmp(api_name, "NtAlpcConnectPort") == 0);
         const std::string port_lower = ToLower(port_name);
-        if (is_alpc && port_lower.find("fontcacheport") != std::string::npos) {
-            std::ostringstream oss;
-            oss << "STUB " << api_name << "(\"" << port_name << "\") -> STATUS_ACCESS_DENIED (skip FontCache wait, fallback to local fonts)";
-            Logger::Instance().Log(LogTag::ALPC, oss.str());
-            return static_cast<NtStatus>(0xC0000022u); // STATUS_ACCESS_DENIED
-        }
         const bool is_csr_port = (port_lower.find("apiport") != std::string::npos ||
                                   port_lower.find("csrss") != std::string::npos);
         KernelHandleObject obj;
@@ -3830,6 +3966,11 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             oss << " recv_len=" << std::dec << blen;
         }
         Logger::Instance().Log(LogTag::ALPC, oss.str());
+        if (ToLower(port_name).find("fontcacheport") != std::string::npos) {
+            Logger::Instance().Log(LogTag::ALPC,
+                "  -> STATUS_PORT_DISCONNECTED (FontCachePort: trigger dwrite.dll local-font fallback)");
+            return static_cast<NtStatus>(0xC0000037u); // STATUS_PORT_DISCONNECTED
+        }
         if (recv_msg != 0 && ToLower(port_name).find("coremessagingregistrar") != std::string::npos) {
             uint8_t reply[0x48]{};
             const uint16_t data_len = 0x30u;   // TotalLength - 0x18 (PORT_MESSAGE32 header)
