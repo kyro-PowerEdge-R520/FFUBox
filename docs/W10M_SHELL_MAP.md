@@ -1132,3 +1132,52 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 ### 3. Next Blocker
 - Synthesizing tiles in `TileDataModelStream` requires intercepting `Windows.Internal.StateRepository.TileDataLayer.AppInfo` (to avoid `sechost.dll` `0x6a6` `RPC_S_INVALID_BINDING`).
 - Alternatively (and more directly for clearing `StartPage.uix (1380, 61)`), inspect `UIXMobile.dll` (`Page.uix` / `PopupControl.uix`: `RealPageAnimationContext`, `FakePageAnimationContext`, `InternalPageLoaded`) and `StartMenu.dll` (`Main.uix#DefaultPage` -> `StartPage.uix` `ConnectToPageAnimationContext`) to see why `PageAnimationContext` is still null when `Panorama.uix (2324, 105) -> (363, 16) -> StartPage.uix (1380, 61)` evaluates `EvaluateIsPanoramaMoving`.
+
+
+---
+
+## 43. Phase 5C.33 — UIB Bytecode Root-Cause of `StartPage.uix (1380, 61)` & `CoreUIPageClient::vtable[6]` Fix
+
+### 1. Definitive UIB Root-Cause Proof (`0xE0554958`)
+Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobile!PAGE.UIX`, `StartMenu!MAIN.UIX`, and `StartMenu!STARTPAGE.UIX`:
+- **`UIXMobile!PAGE.UIX` (`0x519e`)**: `Page` unconditionally constructs `PageAnimationContext` (`01 3c 00 ... 0b 02 00`) in `<Locals>` — `Page.PageAnimationContext` is never null.
+- **`StartMenu!MAIN.UIX` (`0x1114`, Rule #0 at `0x02d0`)**: `DefaultPage` unconditionally invokes `ConnectToPageAnimationContext(PageAnimationContext)` and sets `PageModel.PageAnimationContext = PageAnimationContext` (`10 c1 04`). Confirmed `DefaultPage` rules already ran before the crash because Rule #7 (`0x11d9`, `PageState.PageStack.CloseOnBack = false`) invoked `CoreUISessionClient::vtable[37](0)` at `UIXMobile.dll+0x2152e` (Session property `0x157`).
+- **`StartMenu!STARTPAGE.UIX` (`0x552d`, `0x53af`, `0x3fe4..0x412b`, `0x5753`)**:
+  - `StartPage` constructs `PanoramaBackgroundModel` (`0x552d`) with `PageAnimationContext == null`, and constructs `<Panorama>` (`0x53af`) with `Panes = Panes` (`08 12 00 0c a1 04`), `BackgroundType = StartPanoBackgroundPane`, `BackgroundModel = PanoramaBackgroundModel`.
+  - `StartPage` then evaluates its `<Rules>` sequentially (`@0x0914..0x0974`):
+    1. **Rule `@0x093c` (`0x3fe4..0x404a`)**:
+       ```
+       PageModel.EmptyQuickLaunch = List.IsNullOrEmpty(Tiles);
+       Panorama.Panes = PageModel.InKidZone ? NoAppListPane
+                      : (PageModel.EmptyQuickLaunch ? NoQuickLaunchPanes : Panes);
+       ```
+    2. **7 rules later, Rule `@0x0958` (`0x411f..0x412b`)**:
+       ```
+       PanoramaBackgroundModel.PageAnimationContext = PageModel.PageAnimationContext;
+       ```
+  - **`StartPanoBackgroundPane` Rule #2 (`0x5753`, `res://StartMenu!StartPage.uix (1380, 61)`)** — the *only* `SetProperty(CustomAnimationPlaying)` (`10 d2 04`) in all of `StartMenu.dll`:
+    ```
+    PanoramaBackgroundModel.PageAnimationContext.CustomAnimationPlaying = CustomNavigationAnimationHandle.Playing;
+    ```
+- **Why real W10M never crashes, while FFUBox crashes when `Tiles.Count == 0`**:
+  - On real W10M, `TileDataLayer` / `LayoutModification.xml` provides default pinned tiles (`Tiles.Count > 0`) on startup, so `EmptyQuickLaunch == false` at `0x3fe4` -> `Panorama.Panes = Panes` at `0x4035` is a **no-op** (matches `<Content>` default `0x53af`) -> `StartPage` advances 7 rules to `0x411f` and binds `PanoramaBackgroundModel.PageAnimationContext` -> even if all tiles are later unpinned, `PanoramaBackgroundModel.PageAnimationContext` is already non-null.
+  - With `tileCount = 0`, `EmptyQuickLaunch == true` at `0x3fe4` -> `0x4035` changes `Panorama.Panes` from `Panes` to `NoQuickLaunchPanes` -> synchronously fires `Panorama.uix (2324, 105) -> Panorama.uix (363, 16) -> StartPage.uix (1380, 61)` (`0x5753`) **7 rules before `0x411f` runs**, guaranteeing a null dereference (`0xE0554958`) inside unmodified `StartMenu.dll`.
+
+### 2. Iteration 1 Fix (`CoreUIPageClient::vtable[6]`)
+- **`CoreUIPageClient::vtable[6]` (`NavigatingToReady`)** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Disassembled `OnNavigatingTo` (`UIXMobile.dll+0x1552c`) and `OnNavigatedTo` (`+0x15770`), confirming `Frame->vtable[25]` (`+0x156b4`) calls `CoreUIPageClient::vtable[6]` *before* `OnNavigatingTo` calls `Frame->vtable[30](1)` (`+0x156c4`).
+  - Changed `CoreUIPageClient::vtable[6]` from synchronously tail-calling `OnNavigatedTo` (whose `Frame->vtable[30](0)` was immediately clobbered by `OnNavigatingTo`'s `Frame->vtable[30](1)`) to enqueuing `cb_fn3` (`UIXMobile.dll+0x162c4`) via `EnqueueTaskFront` on `owner_coreui`.
+  - Confirmed `StartPage.uix (1380, 61)` occurs inside `Run #278` (`UIXn.dll+0x5b988`) regardless of `OnNavigatedTo` timing, validating the UIB rule-ordering proof above.
+
+### 3. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=953`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0xe0554958`, `syscalls=7095`, `unimpl_nt=0`, `win32k=9`, `modules=100`, `threads=12`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=8`, `Msgs enqueued/dispatched=303/296`, `vtable[28]=385`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all `nonZero=no`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+
+### 4. Next Blocker (Architectural Decision)
+- Clearing `StartPage.uix (1380, 61)` requires `Tiles.Count >= 1` when `StartPage.uix` runs its initial rule `0x3fe4` so `EmptyQuickLaunch == false` and `Panorama.Panes` stays `Panes` until after `0x411f` binds `PanoramaBackgroundModel.PageAnimationContext`.
+- Cleanest paths for the next sprint:
+  1. **Synthesize 1 `PHONELEGACY` / `SL81WITHOUTWNS` tile in `TileDataModelStream`** (checking if legacy activators bypass `StateRepository` `AppInfo` RPC in `VEEventDispatcher.dll+0x1c3a8`), **or**
+  2. **Intercept `Windows.Internal.StateRepository.TileDataLayer.AppInfo`** (via `RoGetActivationFactory` HLE in `CoreUiHle`) so a `MODERNAPP` synthetic tile materializes without `sechost.dll` RPC.
+
