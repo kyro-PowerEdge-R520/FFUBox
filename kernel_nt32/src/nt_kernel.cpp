@@ -2169,11 +2169,33 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         return STATUS_SUCCESS;
     });
 
-    RegisterSyscall("NtTerminateProcess", [this](CpuContext& ctx, GuestArena&) -> NtStatus {
+    RegisterSyscall("NtTerminateProcess", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
         const uint32_t code = ReadSyscallArg(ctx, 1);
         exit_code_.store(code, std::memory_order_release);
         std::ostringstream oss;
-        oss << "NtTerminateProcess(exit_code=" << code << ")";
+        oss << "NtTerminateProcess(exit_code=0x" << std::hex << code
+            << ", lr=" << SymbolizeAddress(ctx.Lr()) << ")";
+        if (code != 0) {
+            oss << " stack=[";
+            const GuestAddr sp = ctx.Sp();
+            int shown = 0;
+            for (uint32_t off = 0; off < 0x2000 && shown < 16; off += 4) {
+                uint32_t w = 0;
+                if (!arena.ReadValue(sp + off, w)) break;
+                if (w >= 0x00100000u && w < 0x7F000000u && (w & 1u) != 0) {
+                    const std::string sym = SymbolizeAddress(w);
+                    if (sym.find('+') != std::string::npos &&
+                        sym.find("ntdll.dll+") == std::string::npos &&
+                        sym.find("KERNELBASE.dll+") == std::string::npos) {
+                        if (shown > 0) oss << ", ";
+                        oss << sym;
+                        ++shown;
+                    }
+                }
+            }
+            oss << "]";
+            std::fprintf(stderr, "  [NT] %s\n", oss.str().c_str());
+        }
         Logger::Instance().Log(LogTag::SYSCALL, oss.str());
         RequestStopAll();
         return STATUS_SUCCESS;

@@ -395,6 +395,9 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             std::strcmp(tag, "TileDataModelObj") == 0 ||
             std::strcmp(tag, "TileDataModelSubObj") == 0 ||
             std::strcmp(tag, "TileDataModelStream") == 0 ||
+            std::strcmp(tag, "StateRepoAppInfoStatics") == 0 ||
+            std::strcmp(tag, "CoreUIAnonymousStream") == 0 ||
+            std::strcmp(tag, "StartItemContainer") == 0 ||
             std::strcmp(tag, "IObjectCollection") == 0 ||
             std::strcmp(tag, "IAgileReference") == 0) {
             if (a2 != 0) tc.Arena().WriteValue(a2, this_va);
@@ -1467,20 +1470,45 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         // followed by SHCORE.dll!IStream_Read(pStream, &tileCount, 4) and per-tile deserializer (+0x230ac):
         //   16B GUID, 4B field_10, 4B field_14, 4x IStream_ReadStr (uint16_t cch + cch*2 WCHARs),
         //   3x (uint32_t blob_len + blob_len bytes).
-        // Note: serializing tileCount=1 passes VE_GetAllTilesInViewFastMarshal,
-        // VE_MaterializeApplicationActivator (7-token colon-delimited MODERNAPP:... string in str4),
-        // and ParseApplicationUserModelId (AUMID in str1..str3), but subsequently calls
-        // sechost.dll RPC for StateRepository AppInfo lookup, failing with RPC_S_INVALID_BINDING (0x6a6)
-        // and raising FailFast 0xE0464645 before UIX StartPage.uix loads. Keep tileCount=0 until
-        // StateRepository / AppInfo HLE is in place.
+        // Phase 5C.34: Serialize 1 valid MODERNAPP tile so StartPage.uix sees Tiles.Count >= 1
+        // (EmptyQuickLaunch == false at 0x3fe4), paired with RoGetActivationFactory HLE for
+        // Windows.Internal.StateRepository.TileDataLayer.AppInfo.
         const GuestAddr out_ptr = tc.ReadArgU32(5);
         const GuestAddr fake = MakeFakeComObject("TileDataModelStream", 16);
         {
             StreamState st;
+            auto append_u16 = [&](uint16_t v) {
+                st.data.push_back(static_cast<uint8_t>(v & 0xFFu));
+                st.data.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+            };
             auto append_u32 = [&](uint32_t v) {
                 for (int i = 0; i < 4; ++i) st.data.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
             };
-            append_u32(0u); // tileCount = 0
+            auto append_wstr = [&](const char* s) {
+                const uint16_t cch = static_cast<uint16_t>(std::strlen(s));
+                append_u16(cch);
+                for (uint16_t i = 0; i < cch; ++i) {
+                    append_u16(static_cast<uint16_t>(static_cast<unsigned char>(s[i])));
+                }
+            };
+            append_u32(1u); // tileCount = 1
+            // 16B Tile GUID: {11111111-2222-3333-4444-555555555555}
+            static constexpr uint8_t kTileGuid[16] = {
+                0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33,
+                0x44, 0x44, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+            };
+            st.data.insert(st.data.end(), kTileGuid, kTileGuid + 16);
+            append_u32(1u); // field_10
+            append_u32(0u); // field_14
+            const char* kAumid = "Microsoft.WindowsStore_8wekyb3d8bbwe!App";
+            append_wstr(kAumid); // str1
+            append_wstr(kAumid); // str2
+            append_wstr(kAumid); // str3
+            // str4: 7-token colon-delimited activator string parsed by ApplicationActivator::Parse
+            append_wstr("MODERNAPP:Microsoft.WindowsStore_8wekyb3d8bbwe!App:App:0:0:{11111111-2222-3333-4444-555555555555}:0");
+            append_u32(0u); // blob1 len
+            append_u32(0u); // blob2 len
+            append_u32(0u); // blob3 len
             std::lock_guard<std::mutex> lk(mutex_);
             streams_[fake] = std::move(st);
         }
@@ -1489,9 +1517,65 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         }
         std::ostringstream oss;
         oss << "[HLE-COM]   -> TileDataModelSvc_4661::vtable[5] created fake TileDataModelStream=0x"
-            << std::hex << fake << " (tileCount=0) -> *0x" << out_ptr << " (S_OK)";
+            << std::hex << fake << " (tileCount=1) -> *0x" << out_ptr << " (S_OK)";
         Logger::Instance().Log(LogTag::THUNK, oss.str());
         std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "CoreUIAnonymousStream") == 0 && slot == 3) {
+        // CoreUIAnonymousStream::vtable[3](this [r0], target_id [r1], buf_va [r2], msg_size [r3])
+        // Called from UIXRender.dll+0x486a0 when a non-UIX worker thread (e.g. TileDataModel worker)
+        // sends a cross-thread UIX property/dispatch message to an ICoreUI handler.
+        const uint32_t target_id = a1;
+        const GuestAddr src_buf = a2;
+        const uint32_t msg_size = a3;
+        GuestAddr copy_va = src_buf;
+        if (src_buf != 0 && msg_size > 0 && msg_size <= kMsgBufPoolSize) {
+            copy_va = AllocMsgBuffer(msg_size);
+            if (copy_va != 0) {
+                std::vector<uint8_t> tmp(msg_size, 0);
+                tc.Arena().Read(src_buf, tmp.data(), msg_size);
+                tc.Arena().WriteDirect(copy_va, tmp.data(), msg_size);
+            }
+        }
+        RegisteredHandler target{};
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto hit = handlers_.find(target_id);
+            if (hit != handlers_.end()) {
+                target = hit->second;
+                found = true;
+            }
+        }
+        if (found) {
+            QueuedTask task;
+            task.target_coreui = target.owner_coreui;
+            task.target_handler_id = target.handler_id;
+            task.callback_fn = target.callback_fn;
+            task.callback_ctx = target.callback_ctx;
+            task.buf_va = copy_va;
+            task.msg_size = msg_size;
+            EnqueueTask(task);
+        }
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "StateRepoAppInfoStatics") == 0 && slot == 6) {
+        // Windows.Internal.StateRepository.TileDataLayer.AppInfo statics::vtable[6]
+        // Called from VEEventDispatcher.dll+0x1c494:
+        //   (this [r0], user1 [r1], user2 [r2], HSTRING aumid [r3],
+        //    out0 [sp+0], out1 [sp+4], outHstr1 [sp+8], out3 [sp+c],
+        //    outHstr2 [sp+10], out5 [sp+14], out6 [sp+18], out7 [sp+1c])
+        for (uint32_t i = 4; i <= 11; ++i) {
+            const GuestAddr out_va = tc.ReadArgU32(i);
+            if (out_va != 0) {
+                tc.Arena().WriteValue(out_va, static_cast<uint32_t>(0));
+            }
+        }
         tc.SetReturnU32(S_OK);
         return;
     }
@@ -1566,6 +1650,32 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         return;
     }
 
+    if (std::strcmp(tag, "StartItemContainer") == 0) {
+        if (slot == 6) {
+            // IID {FCB7B76C-94E6-44E1-93D0-B9C8F3FD2CFF}::vtable[6](this, uint32_t* outType [r1])
+            // Return type=3 (Group/QuickLaunch container) so entrypointprovider.cpp+0x51658
+            // accepts it and stores it into [r3+0x4c] for StartMenu.dll+0xa600c.
+            if (a1 != 0) tc.Arena().WriteValue(a1, static_cast<uint32_t>(3));
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 10) {
+            // vtable[10] (+0x28): Advise(this, callback [r1], uint32_t* outCookie [r2])
+            if (a2 != 0) tc.Arena().WriteValue(a2, static_cast<uint32_t>(1));
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 16) {
+            // vtable[16] (+0x40): GetItems(this, IObjectArray** ppItems [r1])
+            // Return the parent IObjectCollection (stored at this_va + 4) which holds our CTile.
+            GuestAddr parent_coll = 0;
+            tc.Arena().ReadValue(this_va + 4u, parent_coll);
+            if (a1 != 0) tc.Arena().WriteValue(a1, parent_coll);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+    }
+
     if (std::strcmp(tag, "IObjectCollection") == 0) {
         // IObjectArray / IObjectCollection (CLSID_EnumerableObjectCollection):
         //   vtable[3]: GetCount(UINT* pcObjects [r1])
@@ -1610,6 +1720,29 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             uint32_t qi_fn = 0;
             if (tc.Arena().Read(item, &vtbl, 4) == STATUS_SUCCESS && vtbl != 0 &&
                 tc.Arena().Read(vtbl, &qi_fn, 4) == STATUS_SUCCESS && qi_fn != 0) {
+                // Check if caller requests StartMenu's {FCB7B76C-94E6-44E1-93D0-B9C8F3FD2CFF}
+                // on a leaf CTile (which doesn't implement it; entrypointprovider.cpp+0x51632
+                // dereferences *ppv without checking GetAt's HRESULT).
+                uint8_t riid[16]{};
+                static constexpr uint8_t kIidStartItemContainer[16] = {
+                    0x6C, 0xB7, 0xB7, 0xFC, 0xE6, 0x94, 0xE1, 0x44,
+                    0x93, 0xD0, 0xB9, 0xC8, 0xF3, 0xFD, 0x2C, 0xFF,
+                };
+                if (a2 != 0 && tc.Arena().Read(a2, riid, 16) == STATUS_SUCCESS &&
+                    std::memcmp(riid, kIidStartItemContainer, 16) == 0 &&
+                    kernel_->SymbolizeAddress(qi_fn & ~1u) != "StartMenu.dll+0x76058") {
+                    const GuestAddr fake = MakeFakeComObject("StartItemContainer", 24);
+                    tc.Arena().WriteValue(fake + 4u, this_va); // store parent IObjectCollection
+                    if (a3 != 0) tc.Arena().WriteValue(a3, fake);
+                    std::ostringstream oss;
+                    oss << "[HLE-COM]   -> IObjectCollection::GetAt(IID_FCB7B76C) item=0x"
+                        << std::hex << item << " qi=" << kernel_->SymbolizeAddress(qi_fn & ~1u)
+                        << " -> fake StartItemContainer=0x" << fake << " (S_OK)";
+                    Logger::Instance().Log(LogTag::THUNK, oss.str());
+                    std::fprintf(stderr, "  %s\n", oss.str().c_str());
+                    tc.SetReturnU32(S_OK);
+                    return;
+                }
                 tc.Cpu().r[0] = item;
                 tc.Cpu().r[1] = a2;
                 tc.Cpu().r[2] = a3;
@@ -1761,6 +1894,65 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
     }
 
     auto& hle = kernel.HlePatcher();
+
+    // Phase 5C.34: Intercept RoGetActivationFactory for
+    // Windows.Internal.StateRepository.TileDataLayer.AppInfo so VEEventDispatcher.dll+0x1c3a8
+    // can materialize synthetic MODERNAPP tiles without hitting sechost.dll RPC (0x6a6).
+    hle.RegisterExportHook("combase.dll", "RoGetActivationFactory", [this](ThunkCallContext& tc) {
+        const GuestAddr hstr_va = tc.ReadArgU32(0);
+        const GuestAddr iid_va = tc.ReadArgU32(1);
+        const GuestAddr factory_va = tc.ReadArgU32(2);
+
+        std::string class_name;
+        if (hstr_va != 0) {
+            uint32_t len = 0;
+            uint32_t buf_va = 0;
+            if (tc.Arena().ReadValue(hstr_va + 4, len) &&
+                tc.Arena().ReadValue(hstr_va + 0x10, buf_va) &&
+                buf_va != 0 && len > 0 && len <= 256) {
+                class_name.reserve(len);
+                for (uint32_t i = 0; i < len; ++i) {
+                    uint16_t ch = 0;
+                    if (!tc.Arena().ReadValue(buf_va + i * 2, ch)) break;
+                    class_name.push_back(ch < 128 ? static_cast<char>(ch) : '?');
+                }
+            }
+        }
+
+        if (class_name == "Windows.Internal.StateRepository.TileDataLayer.AppInfo") {
+            const GuestAddr fake = MakeFakeComObject("StateRepoAppInfoStatics", 16);
+            if (factory_va != 0) {
+                tc.Arena().WriteValue(factory_va, fake);
+            }
+            std::ostringstream oss;
+            oss << "[HLE-COM] RoGetActivationFactory(\"" << class_name
+                << "\", iid=0x" << std::hex << iid_va
+                << ", lr=" << kernel_->SymbolizeAddress(tc.Cpu().Lr())
+                << ") -> 0x" << fake << " (S_OK)";
+            Logger::Instance().Log(LogTag::THUNK, oss.str());
+            std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+
+        const GuestAddr orig_tramp =
+            kernel_->HlePatcher().GetOriginalTrampoline("combase.dll", "RoGetActivationFactory");
+        if (orig_tramp != 0) {
+            if (!class_name.empty()) {
+                std::ostringstream oss;
+                oss << "[HLE-COM] RoGetActivationFactory(\"" << class_name
+                    << "\", lr=" << kernel_->SymbolizeAddress(tc.Cpu().Lr())
+                    << ") -> fallthrough";
+                Logger::Instance().Log(LogTag::THUNK, oss.str());
+            }
+            tc.Cpu().r[15] = orig_tramp & ~1u;
+            return;
+        }
+        if (factory_va != 0) {
+            tc.Arena().WriteValue(factory_va, static_cast<uint32_t>(0));
+        }
+        tc.SetReturnU32(0x80040154u); // REGDB_E_CLASSNOTREG
+    });
 
     // Phase 5C.9: real combase CoInitializeSecurity fails with E_OUTOFMEMORY under emulation,
     // which StartMenu's FAIL_FAST path (entrypoint.cpp:0xf0) turns into __fastfail(7).
@@ -1964,6 +2156,19 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
         if (r0 != 0) tc.Arena().WriteValue(r0, fake);
         std::ostringstream oss;
         oss << "[HLE] CoreMessaging.dll!CoreUICreateClientWindowIDManager(out=0x"
+            << std::hex << r0 << ", lr=" << kernel_->SymbolizeAddress(tc.Cpu().Lr())
+            << ") -> fake=0x" << fake << " (S_OK)";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(S_OK);
+    });
+
+    hle.RegisterExportHook("CoreMessaging.dll", "CoreUICreateAnonymousStream", [this](ThunkCallContext& tc) {
+        const uint32_t r0 = tc.ReadArgU32(0);
+        const GuestAddr fake = MakeFakeComObject("CoreUIAnonymousStream", 16);
+        if (r0 != 0) tc.Arena().WriteValue(r0, fake);
+        std::ostringstream oss;
+        oss << "[HLE] CoreMessaging.dll!CoreUICreateAnonymousStream(out=0x"
             << std::hex << r0 << ", lr=" << kernel_->SymbolizeAddress(tc.Cpu().Lr())
             << ") -> fake=0x" << fake << " (S_OK)";
         Logger::Instance().Log(LogTag::THUNK, oss.str());
