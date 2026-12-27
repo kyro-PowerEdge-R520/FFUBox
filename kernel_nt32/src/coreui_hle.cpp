@@ -372,7 +372,9 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             std::strcmp(tag, "CoreUIClientWindow") == 0 ||
             std::strcmp(tag, "CoreUIHelper") == 0 ||
             std::strcmp(tag, "CoreUISession") == 0 ||
-            std::strcmp(tag, "IVEEventDispatcher") == 0) {
+            std::strcmp(tag, "IVEEventDispatcher") == 0 ||
+            std::strcmp(tag, "TileDataModelSvc_4661") == 0 ||
+            std::strcmp(tag, "TileDataModelSvc_4B6C") == 0) {
             if (a2 != 0) tc.Arena().WriteValue(a2, this_va);
             tc.SetReturnU32(S_OK);
             return;
@@ -1239,6 +1241,17 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
             0x41, 0x8B, 0x35, 0xA6, 0xB3, 0x04, 0x7F, 0x47,
             0xB8, 0xE5, 0x7E, 0xDB, 0x1A, 0x5D, 0x7A, 0xCD,
         };
+        // Phase 5C.16: tiledatamodelsvc (AppId {65E2E13A-7110-4912-9F03-9A42E253D8F6})
+        // {4661626C-9F41-40A9-B3F5-5580E80CB347} (StartMenu.dll+0x764b6, IID {93AF7F9C-2F24-4377-BE59-A3A109D0AC64})
+        static constexpr uint8_t kClsidTileDataModelSvc4661[16] = {
+            0x6C, 0x62, 0x61, 0x46, 0x41, 0x9F, 0xA9, 0x40,
+            0xB3, 0xF5, 0x55, 0x80, 0xE8, 0x0C, 0xB3, 0x47,
+        };
+        // {4B6C85F1-A6D9-433A-9789-89EA153626ED} (StartMenu.dll+0x763a2, +0x850f6)
+        static constexpr uint8_t kClsidTileDataModelSvc4B6C[16] = {
+            0xF1, 0x85, 0x6C, 0x4B, 0xD9, 0xA6, 0x3A, 0x43,
+            0x97, 0x89, 0x89, 0xEA, 0x15, 0x36, 0x26, 0xED,
+        };
 
         auto format_guid = [](const uint8_t g[16]) {
             uint32_t d1 = 0;
@@ -1253,14 +1266,29 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
             return std::string(buf);
         };
 
+        const char* fake_tag = nullptr;
+        const char* clsid_name = nullptr;
         if (std::memcmp(clsid, kClsidVeEventDispatcher, sizeof(clsid)) == 0) {
-            const GuestAddr fake = MakeFakeComObject("IVEEventDispatcher", 32);
+            fake_tag = "IVEEventDispatcher";
+            clsid_name = "CLSID_VEEventDispatcher";
+        } else if (std::memcmp(clsid, kClsidTileDataModelSvc4661, sizeof(clsid)) == 0) {
+            fake_tag = "TileDataModelSvc_4661";
+            clsid_name = "CLSID_TileDataModelSvc_4661";
+        } else if (std::memcmp(clsid, kClsidTileDataModelSvc4B6C, sizeof(clsid)) == 0) {
+            fake_tag = "TileDataModelSvc_4B6C";
+            clsid_name = "CLSID_TileDataModelSvc_4B6C";
+        }
+
+        if (fake_tag != nullptr) {
+            const GuestAddr fake = MakeFakeComObject(fake_tag, 32);
             if (ppv_va != 0) {
                 tc.Arena().WriteValue(ppv_va, fake);
             }
             std::ostringstream oss;
-            oss << "[HLE-COM] CoCreateInstance(CLSID_VEEventDispatcher, ctx=0x" << std::hex
-                << dw_cls_ctx << ", riid=0x" << riid_va << ") -> 0x" << fake << " (S_OK)";
+            oss << "[HLE-COM] CoCreateInstance(" << clsid_name << ", ctx=0x" << std::hex
+                << dw_cls_ctx << ", riid=0x" << riid_va
+                << ", lr=" << kernel_->SymbolizeAddress(tc.Cpu().Lr())
+                << ") -> 0x" << fake << " (S_OK)";
             Logger::Instance().Log(LogTag::THUNK, oss.str());
             std::fprintf(stderr, "  %s\n", oss.str().c_str());
             tc.SetReturnU32(S_OK);

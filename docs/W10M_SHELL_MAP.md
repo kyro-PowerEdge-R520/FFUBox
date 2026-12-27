@@ -678,3 +678,24 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 
 
 
+## 27. Phase 5C.15 — `tiledatamodelsvc` Fake COM Objects in `CoCreateInstance`
+
+### 1. Analysis
+- Both `{4661626C-9F41-40A9-B3F5-5580E80CB347}` and `{4B6C85F1-A6D9-433A-9789-89EA153626ED}` are registered in the W10M `SOFTWARE` hive under `AppId = {65E2E13A-7110-4912-9F03-9A42E253D8F6}` (`tiledatamodelsvc`).
+- Disassembling `StartMenu.dll+0x7649c..0x764f6` shows `StartMenu.dll+0x764b4` calls `CoCreateInstance(CLSID={4661626C-9F41-40A9-B3F5-5580E80CB347}, NULL, CLSCTX_LOCAL_SERVER (0x4), IID={93AF7F9C-2F24-4377-BE59-A3A109D0AC64}, &out)`, fast-failing on `HRESULT < 0`, and otherwise caching the interface pointer and calling `vtable[1]` (`AddRef`).
+
+### 2. Implementation & Results
+- [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp): Extended `combase.dll!CoCreateInstance` to return 32-slot fake COM objects via `MakeFakeComObject` (with `QueryInterface` returning `this` and `S_OK`) for:
+  - `{4661626C-9F41-40A9-B3F5-5580E80CB347}` -> `TileDataModelSvc_4661`
+  - `{4B6C85F1-A6D9-433A-9789-89EA153626ED}` -> `TileDataModelSvc_4B6C`
+- Result of one `test_w10m_shell` run:
+  - `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=920`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+  - `StartHost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=6097`, `unimpl_nt=0`, `win32k=9`, `modules=91`, `threads=5`.
+  - **`CoCreateInstance` misses**: `0` (all 7 calls returned `S_OK`: `TileDataModelSvc_4B6C` at `+0x850f6`/`+0x763a2`, `TileDataModelSvc_4661` at `+0x851a2`/`+0x764b6` x2, `CLSID_VEEventDispatcher` at `+0x7642a` x2).
+  - **Vtable slots invoked**:
+    - `TileDataModelSvc_4B6C`: `vtable[1]` (`AddRef`), `vtable[2]` (`Release`), `vtable[12]` (`lr=StartMenu.dll+0xb9974`, `a1=0xffe250`, `a2=0x0`).
+    - `TileDataModelSvc_4661`: `vtable[1]` (`AddRef`), `vtable[2]` (`Release`), `vtable[8]` (`lr=StartMenu.dll+0x8351a` and `lr=StartMenu.dll+0x85030`, passing 16-byte GUID args).
+  - **`tid=120` progress**: `PhoneSharedModelInitialization` cleared its WIL fast-fail (`hr=0x80040154`), then faulted on a NULL read (`VA=0x0`) at `PC=0x24349b0` (`StartMenu.dll+0x849b0`, `R0=0x0`) immediately after `TileDataModelSvc_4661::vtable[8]` (`lr=StartMenu.dll+0x85030`) returned `S_OK` without populating an out-pointer.
+  - **CoreUiHle**: `ICoreUI=2`, `Handlers=8`, `Msgs enqueued/dispatched=230/230`, `vtable[28]=952`.
+  - **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all zero-filled), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `Blend/DS/RS/Samp=4/1/1/1`.
+  - **Unimplemented syscalls**: `0` NT unimpls, `0` win32k unimpls.
