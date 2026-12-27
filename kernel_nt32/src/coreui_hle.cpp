@@ -995,41 +995,37 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         }
         if (slot == 7) {
             // CoreUIPageClient::vtable[7](this) (UIXMobile.dll+0x151fe): PageLoadedReady after cb_fn5.
-            // Tail-call cb_fn4 (OnNavigatingTo) synchronously so it posts 0x10016245 directly into
-            // UIX's internal dispatcher (0x10020664) before StartPage/Panorama layout completes.
+            // Phase 5C.35: Enqueue cb_fn4 (UIXMobile.dll+0x16268 -> OnNavigatingTo) onto owner_coreui
+            // rather than tail-calling OnNavigatingTo synchronously inside Run #278, so Run #278
+            // returns cleanly to ICoreUI::vtable[28] and drains all pending handler_id=260
+            // CoreUIAnonymousStream property updates (and UIX deferred tasks) before StartPage runs.
             GuestAddr listener = 0;
             GuestAddr cb_fn4 = 0;
+            GuestAddr owner_coreui = 0;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 auto it = page_clients_.find(this_va);
                 if (it != page_clients_.end() && it->second.cb_fn4 != 0) {
                     listener = it->second.listener;
                     cb_fn4 = it->second.cb_fn4;
+                    owner_coreui = it->second.owner_coreui;
                     it->second.cb_fn4 = 0;
                 }
             }
-            if (listener != 0 && cb_fn4 != 0) {
-                // cb_fn4 (UIXMobile.dll+0x16268) merely posts 0x10016245 -> 0x1001552c (OnNavigatingTo)
-                // to the back of UIX's internal dispatcher queue (after StartPage/Panorama layout).
-                // Tail-call OnNavigatingTo(Page* = listener - 0x20, 0, 0, 0) directly so Frame->vtable[25]/[30](1)
-                // and Page navigation state update immediately on PageLoadedReady.
-                const GuestAddr on_nav_to = (cb_fn4 & ~1u) - 0xD3Cu; // UIXMobile.dll+0x1552c
-                const GuestAddr page_ptr = listener - 0x20u;
+            if (listener != 0 && cb_fn4 != 0 && owner_coreui != 0) {
+                QueuedTask t;
+                t.target_coreui = owner_coreui;
+                t.target_handler_id = 0;
+                t.callback_fn = cb_fn4 & ~1u;
+                t.callback_ctx = listener;
+                t.buf_va = 0;
+                t.msg_size = 0;
+                EnqueueTask(t);
                 std::ostringstream oss;
-                oss << "[HLE-COM]   -> CoreUIPageClient::vtable[7] tail-calling OnNavigatingTo="
-                    << kernel_->SymbolizeAddress(on_nav_to) << " page=0x" << std::hex << page_ptr;
+                oss << "[HLE-COM]   -> CoreUIPageClient::vtable[7] enqueued cb_fn4="
+                    << kernel_->SymbolizeAddress(cb_fn4 & ~1u) << " listener=0x" << std::hex << listener;
                 Logger::Instance().Log(LogTag::THUNK, oss.str());
-                const GuestAddr orig_lr = tc.Cpu().Lr();
-                const GuestAddr sp = tc.Cpu().Sp() - 8u;
-                tc.Arena().WriteValue(sp + 0u, orig_lr);
-                tc.Arena().WriteValue(sp + 4u, on_nav_to | 1u);
-                tc.Cpu().SetSp(sp);
-                tc.Cpu().r[0] = page_ptr;
-                tc.Cpu().r[1] = 0;
-                tc.Cpu().r[2] = 0;
-                tc.Cpu().r[3] = 0;
-                tc.Cpu().SetLr(kTailCallTrampVa | 1u);
-                return;
+                std::fprintf(stderr, "  %s\n", oss.str().c_str());
             }
             tc.SetReturnU32(S_OK);
             return;
@@ -1551,18 +1547,38 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             }
         }
         if (found) {
-            uint32_t w0 = 0, w1 = 0, w2 = 0;
+            uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0, w5 = 0;
             if (copy_va != 0 && msg_size >= 12) {
                 tc.Arena().ReadValue(copy_va + 0, w0);
                 tc.Arena().ReadValue(copy_va + 4, w1);
                 tc.Arena().ReadValue(copy_va + 8, w2);
             }
+            if (copy_va != 0 && msg_size >= 24) {
+                tc.Arena().ReadValue(copy_va + 12, w3);
+                tc.Arena().ReadValue(copy_va + 16, w4);
+                tc.Arena().ReadValue(copy_va + 20, w5);
+            }
+            uint32_t pinned_cnt = 0xFFFFFFFFu;
+            uint32_t apps_cnt = 0xFFFFFFFFu;
+            if (start_menu_model_va_ != 0) {
+                GuestAddr list_va = 0;
+                if (tc.Arena().ReadValue(start_menu_model_va_ + 0x40u, list_va) && list_va != 0) {
+                    tc.Arena().ReadValue(list_va + 0x20u, pinned_cnt);
+                }
+                list_va = 0;
+                if (tc.Arena().ReadValue(start_menu_model_va_ + 0x3Cu, list_va) && list_va != 0) {
+                    tc.Arena().ReadValue(list_va + 0x20u, apps_cnt);
+                }
+            }
             {
                 std::ostringstream oss;
                 oss << "[HLE-COM]   -> CoreUIAnonymousStream::vtable[3] enqueue target_id=0x"
                     << std::hex << target_id << " w0=0x" << w0 << " w1=0x" << w1
-                    << " w2=" << kernel_->SymbolizeAddress(w2 & ~1u);
+                    << " w2=" << kernel_->SymbolizeAddress(w2 & ~1u)
+                    << " obj=0x" << w4 << " prop=0x" << w5
+                    << " pinned=" << std::dec << pinned_cnt << " apps=" << apps_cnt;
                 Logger::Instance().Log(LogTag::THUNK, oss.str());
+                std::fprintf(stderr, "  %s\n", oss.str().c_str());
             }
             QueuedTask task;
             task.target_coreui = target.owner_coreui;
@@ -1674,7 +1690,10 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         }
         if (slot == 10) {
             // vtable[10] (+0x28): Advise(this, callback [r1], uint32_t* outCookie [r2])
-            if (a2 != 0) tc.Arena().WriteValue(a2, static_cast<uint32_t>(1));
+            if (a2 != 0) {
+                tc.Arena().WriteValue(a2, static_cast<uint32_t>(1));
+                start_menu_model_va_ = a2 - 0x60u;
+            }
             tc.SetReturnU32(S_OK);
             return;
         }
@@ -2187,6 +2206,30 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
         Logger::Instance().Log(LogTag::THUNK, oss.str());
         std::fprintf(stderr, "  %s\n", oss.str().c_str());
         tc.SetReturnU32(S_OK);
+    });
+
+    // Phase 5C.35: Avoid RPCShellChrome\Server RPC failures returning non-zero / S_OK
+    // to StartMenu.dll!InKidZone / IsLockdownActive / InAppCorner (StartPage.uix Rule #10).
+    for (const char* kz_fn : {"Shell_IsKidZoneActive", "Shell_IsKidZoneEnabled"}) {
+        hle.RegisterExportHook("shellchromeapi.dll", kz_fn, [this, kz_fn](ThunkCallContext& tc) {
+            std::ostringstream oss;
+            oss << "[HLE] shellchromeapi.dll!" << kz_fn
+                << "(lr=" << kernel_->SymbolizeAddress(tc.Cpu().Lr()) << ") -> FALSE (0)";
+            Logger::Instance().Log(LogTag::THUNK, oss.str());
+            std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            tc.SetReturnU32(0u);
+        });
+    }
+    hle.RegisterExportHook("shellchromeapi.dll",
+                           "?Shell_GetCurrentLockdownProfile@@YAJHPAU_GUID@@@Z",
+                           [this](ThunkCallContext& tc) {
+        std::ostringstream oss;
+        oss << "[HLE] shellchromeapi.dll!Shell_GetCurrentLockdownProfile(a0=0x"
+            << std::hex << tc.ReadArgU32(0) << ", out=0x" << tc.ReadArgU32(1)
+            << ", lr=" << kernel_->SymbolizeAddress(tc.Cpu().Lr()) << ") -> 0x80070002";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(0x80070002u); // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
     });
 
     for (const char* comp_fn : {"CoreUIClientCreate", "CoreUIFactoryCreate", "CoreUIServerCreate"}) {

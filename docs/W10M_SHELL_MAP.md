@@ -1206,3 +1206,34 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 - Although `tid=148` materializes our synthetic tile (`StartMenu.dll+0x7e8e4 -> 0x7e148 -> 0x59b6c`, creating `TileCache_6_0_Header.bin` / `TileCache_6_0_Data.bin`) and enqueues 17 `CoreUIAnonymousStream` updates (`UIXRender.dll+0x45fd8`) to `handler_id=260`, `tid=104` remains inside its startup `Run #278` callback after waking from `NtWaitForSingleObject(0x64C)` (`24` queued messages undispatched) and still hits `StartPage.uix (1380, 61)` (`0xE0554958`). Next sprint should verify whether `StartPage.uix` reads `EmptyQuickLaunch` / `Tiles` from a UI-thread-mirrored list updated by `handler_id=260` (requiring `0x7fb21000`'s `handler_id=260` queue to drain before `StartPage.uix` evaluates `0x3fe4`) or whether `InKidZone` / another `StartPage.uix` rule is mutating `Panorama.Panes` before `0x411f`.
 
 
+
+
+---
+
+## 45. Phase 5C.35 — `StartPage.uix (1380, 61)` Elimination Proof, `ShellChromeAPI` Lockdown/KidZone HLE, and `CoreUIPageClient::vtable[7]` Queue Ordering
+
+### 1. Root-Cause Investigation & Fixes (3 Fix-Build-Run Iterations)
+- **Pre-Iteration Verification (`StartMenu.dll` & `UIXRender.dll` Disassembly)**:
+  - Disassembled `UIXRender.dll+0x45fac` (`handler_id=260`) -> `+0x45fd8` -> `+0x46028` (`SpDispatchPropertyChanged`: calls `g_pHost->vtable[3](obj, prop_id)`), confirming the 18 `CoreUIAnonymousStream` messages are cross-thread `PropertyChanged` notifications rather than list-mirroring mutations.
+  - Disassembled `StartMenu.dll+0x5745c` (`GetAllPinnedTiles` at `+0x574fe` directly returns `[r4+0x40]`; `GetAllApplications` at `+0x5752c` directly returns `[r4+0x3c]`; `PopulateTileCollections` at `+0x7e498` waits on `[r5+0xb4]` = event `0x64C`) and `StartMenu.dll+0x59b6c` (`ArrayList::Add` increments `[list+0x20]` synchronously on `tid=148` and posts `prop=0xffff0001`).
+  - Captured `start_menu_model_va_` (`a2 - 0x60`) in `StartItemContainer::vtable[10]` and instrumented `CoreUIAnonymousStream::vtable[3]` (`obj`, `prop`, `pinned`, `apps`), proving **`pinned=1 apps=1`** (`obj=0x1165a88 prop=0xffff0001` for `PinnedTiles`, `obj=0x11656d0 prop=0xffff0001` for `AllAppsList`) **before** `tid=148` signals `NtSetEvent(0x64C)`.
+- **Iteration 1 — `ShellChromeAPI.dll` KidZone & Lockdown HLE** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp), [coreui_hle.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/coreui_hle.h)):
+  - Decoded `StartPage.uix` Rule #10 (`0x3fe4..0x404b`: `PageModel.EmptyQuickLaunch = List.IsNullOrEmpty(Tiles); Panorama.Panes = (PageModel.InKidZone || InAppCorner) ? NoAppListPane : (EmptyQuickLaunch ? NoQuickLaunchPanes : Panes)`), where `StartMenu.dll+0x50336` (`InKidZone`) treats any nonzero `Shell_IsKidZoneActive` return as `true` and `StartMenu.dll+0x750cc`/`+0x750f4` (`IsLockdownActive`/`InAppCorner`) call `Shell_GetCurrentLockdownProfile` over `RPCShellChrome\Server`.
+  - Hooked `shellchromeapi.dll!Shell_IsKidZoneActive` (`-> 0`), `Shell_IsKidZoneEnabled` (`-> 0`), and `?Shell_GetCurrentLockdownProfile@@YAJHPAU_GUID@@@Z` (`-> 0x80070002`), eliminating 3 failing `RPCShellChrome\Server` RPC attempts and proving `InKidZone == false`, `IsLockdownActive == false`, and `InAppCorner == false`. `StartPage.uix (1380, 61)` still fired.
+- **Iteration 2 — `CoreUIPageClient::vtable[7]` (`PageLoadedReady`) Queue Ordering** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Changed `CoreUIPageClient::vtable[7]` from synchronously tail-calling `OnNavigatingTo` inside `Run #278` to enqueuing `cb_fn4` (`UIXMobile.dll+0x16268`) onto `owner_coreui` via `EnqueueTask(t)` so `Run #278` can return cleanly to `ICoreUI::vtable[28]` and drain `handler_id=260` / deferred tasks in native order.
+  - Confirmed `CoreUISessionClient::vtable[37]` (`DefaultPage` Rule #7) and `StartPage.uix (1380, 61)` still execute synchronously inside `Run #278` before `Run #278` ever returns to `ICoreUI::vtable[28]`.
+- **Iteration 3 — Decisive Rule-Order Falsification Experiment (Reverted After Proof)**:
+  - Temporarily rotated `StartPage.uix` Rule #17 (`0x6f9`: `PanoramaBackgroundModel.PageAnimationContext = PageModel.PageAnimationContext`) ahead of Rule #10 (`0x5be`: `Panorama.Panes = ...`) in `StartMenu.dll`'s `.rsrc` UIB (`StartMenu.dll+0x141f90+0x93c`), verified the guard applied cleanly, and observed `StartPage.uix (1380, 61)` (`Null-reference while attempting a 'Property Set' of 'CustomAnimationPlaying' on a null instance`) **still fired**. Reverted the experimental UIB rotation immediately.
+  - **Definitive Conclusion**: The Phase 5C.33 hypothesis (that Rule #10 mutating `Panorama.Panes` 7 rules before Rule #17 caused the null `PageAnimationContext`) is **disproved** — `StartPage.uix (1380, 61)` fires even with `pinned=1`, `apps=1`, `InKidZone=false`, `InAppCorner=false`, AND Rule #17 placed ahead of Rule #10.
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=1195`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0xe0554958`, `syscalls=7153`, `unimpl_nt=0`, `win32k=9`, `modules=101`, `threads=13`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=8`, `Msgs enqueued/dispatched=320/296`, `vtable[28]=376`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all `nonZero=no`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+
+### 3. Next Blocker
+- Because `StartPage.uix (1380, 61)` (`PanoramaBackgroundModel.PageAnimationContext.CustomAnimationPlaying = CustomNavigationAnimationHandle.Playing`) still dereferences null even when Rule #17 (`PanoramaBackgroundModel.PageAnimationContext = PageModel.PageAnimationContext`) runs before Rule #10, there are only two remaining causes to inspect in the next sprint:
+  1. **`PageModel.PageAnimationContext` itself is `null`** when `StartPage.uix` runs (verify in `Main.uix` `0x1119` vs `0x112a` why `DefaultPage`'s `PageModel.PageAnimationContext = PageAnimationContext` either did not run or was overwritten with `null` before `StartPage` constructed — e.g. `UIXMobile!Page.uix` `PageAnimationContext` initialization or `InView`/`IsNavigating` trigger), **or**
+  2. **`Panorama.uix (2324, 105) -> (363, 16)` constructs `StartPanoBackgroundPane` during `<Panorama>` construction (`0x53af`) before *any* `StartPage.uix` `<Rules>` run**, and on real W10M `Panorama.uix (2324, 105)` is gated on a property/state that differs in FFUBox.
