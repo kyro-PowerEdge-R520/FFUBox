@@ -1716,6 +1716,71 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         return STATUS_SUCCESS;
     });
 
+    RegisterSyscall("NtSetInformationFile", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        // NTSTATUS NtSetInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock,
+        //                               PVOID FileInformation, ULONG Length,
+        //                               FILE_INFORMATION_CLASS FileInformationClass)
+        const uint32_t h = ReadSyscallArg(ctx, 0);
+        const GuestAddr io_status_ptr = ReadSyscallArg(ctx, 1);
+        const GuestAddr buf_ptr = ReadSyscallArg(ctx, 2);
+        const uint32_t len = ReadSyscallArg(ctx, 3);
+        const uint32_t info_class = ReadSyscallArg(ctx, 4);
+        auto obj = LookupHandle(h);
+        if (!obj || obj->kind != KernelHandleObject::Kind::File) {
+            return STATUS_INVALID_HANDLE;
+        }
+
+        auto write_iosb = [&](NtStatus st, uint32_t info) {
+            if (io_status_ptr != 0) {
+                arena.WriteValue(io_status_ptr, st);
+                arena.WriteValue(io_status_ptr + 4, info);
+            }
+        };
+
+        NtStatus status = STATUS_SUCCESS;
+        int64_t new_val = 0;
+        bool has_val = false;
+        if (info_class == 14) { // FilePositionInformation
+            if (buf_ptr == 0 || len < 8) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if (!arena.ReadValue(buf_ptr, new_val)) {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            if (new_val < 0) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            {
+                std::lock_guard<std::mutex> flock(obj->sync_mutex);
+                obj->file_pos = static_cast<uint64_t>(new_val);
+            }
+            has_val = true;
+        } else if (info_class == 20) { // FileEndOfFileInformation
+            if (buf_ptr != 0 && len >= 8 && arena.ReadValue(buf_ptr, new_val) && new_val >= 0 &&
+                new_val <= 64LL * 1024LL * 1024LL) {
+                std::lock_guard<std::mutex> flock(obj->sync_mutex);
+                obj->file_bytes.resize(static_cast<size_t>(new_val));
+                has_val = true;
+            }
+        } else if (info_class == 4 || info_class == 13) {
+            // FileBasicInformation (4), FileDispositionInformation (13): clean STATUS_SUCCESS
+        }
+
+        write_iosb(status, 0);
+        {
+            std::ostringstream oss;
+            oss << "  NtSetInformationFile(h=0x" << std::hex << h
+                << ", class=" << std::dec << info_class
+                << ", len=" << len;
+            if (has_val) {
+                oss << ", val=" << new_val;
+            }
+            oss << ") -> 0x" << std::hex << status;
+            Logger::Instance().Log(LogTag::SYSCALL, oss.str());
+        }
+        return status;
+    });
+
     RegisterSyscall("NtQueryVolumeInformationFile", [](CpuContext&, GuestArena&) -> NtStatus {
         return STATUS_SUCCESS;
     });

@@ -902,3 +902,30 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
   - New COM activation miss: `CoCreateInstance(clsid={88D96A05-F192-11D4-A65F-0040963251E5} [CLSID_DOMDocument60 / msxml6.dll], ctx=0x1 [CLSCTX_INPROC_SERVER], lr=StartMenu.dll+0xee876 / +0xee95c) -> REGDB_E_CLASSNOTREG`.
   - Because `CLSID_DOMDocument60` fails on both `DefaultLayouts.xml` and the fallback `GetDefaultLayoutXml()` string, `StartMenu.dll` throws via `NtRaiseException` (which returns `STATUS_NOT_IMPLEMENTED` `0xC0000002`, causing recursive `NtRaiseException` on `tid=128`), leaving `tid=104` still waiting on `NtWaitForSingleObject(0x630)`.
 
+
+---
+
+## 35. Phase 5C.24 — `NtSetInformationFile` (`SSN=0x0027`) & `CoCreateInstance` Trampoline Fallthrough (`msxml6.dll` Native Load)
+
+### 1. Implementation
+- [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp):
+  - Implemented `NtSetInformationFile` (`SSN=0x0027`): supports `FilePositionInformation` (`14`: reads `int64_t CurrentByteOffset` and updates `obj->file_pos` under `obj->sync_mutex`), `FileEndOfFileInformation` (`20`: resizes `obj->file_bytes` when in bounds), and clean `STATUS_SUCCESS` handling for `FileBasicInformation` (`4`) and `FileDispositionInformation` (`13`), writing `IoStatusBlock` and logging the info class.
+- [hle_thunk.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/hle_thunk.h) & [hle_thunk.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/hle_thunk.cpp):
+  - Added original-export Thumb-2 trampoline support to `HleExportPatcher`: lazily reserves a 4KB `RWX` trampoline page at `kHleTrampolineBase = 0x7FB10000u` (between `kGdiSharedTableVa` and `kFakeComPoolBase`) and, before overwriting each patched export's first 8 bytes, emits a 16-byte trampoline (`orig_bytes[0..7]` + `LDR.W PC, [PC, #0]` + `(export_va + 8) | 1`) accessible via `GetOriginalTrampoline(dll_name, export_name)`.
+  - Verified `combase.dll!CoCreateInstance` (`RVA=0x54725`) starts with two position-independent 4-byte Thumb-2 instructions (`e92d 4bf0` `push.w {r4-r9, r11, lr}` and `f10d 0b18` `add.w r11, sp, #0x18`), making the 8-byte prologue copy safe to execute out-of-line.
+- [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp):
+  - Updated the `combase.dll!CoCreateInstance` HLE hook to fall through to real `combase.dll!CoCreateInstance` via `GetOriginalTrampoline("combase.dll", "CoCreateInstance")` (setting `tc.Cpu().r[15] = orig_tramp & ~1u` without clobbering `R0-R3`, `SP`, or `LR`) when `CLSID_DOMDocument60` (`{88D96A05-F192-11D4-A65F-0040963251E5}`) is requested with `CLSCTX_INPROC_SERVER`, while preserving HLE overrides for `CLSID_VEEventDispatcher`, `CLSID_TileDataModelSvc_4661`, and `CLSID_TileDataModelSvc_4B6C`.
+
+### 2. Results (`test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=903`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0` (15s watchdog), `syscalls=7574` (+258), `unimpl_nt=0` (-1), `win32k=9`, `modules=98` (+1: `msxml6.dll`), `threads=6`.
+- **`tid=128` / `msxml6.dll` progress**:
+  - `NtSetInformationFile(h=0x7a0, class=14, len=8, val=0)` succeeded cleanly (`STATUS_SUCCESS`), leaving `unimpl_nt=0`.
+  - `CoCreateInstance(CLSID_DOMDocument60, ctx=0x1)` fell through via trampoline `0x7fb10000` to real `combase.dll!CoCreateInstance`, which natively loaded `msxml6.dll` (`base=0x03a60000`, `size=0x189000`, `RELOCATED`) and `msxml6r.dll`, queried `HKLM\Software\Microsoft\Msxml60`, instantiated `DOMDocument60` (twice: `StartMenu.dll+0xee876` and `+0xee95c`), and read `DefaultLayouts.xml` via `NtReadFile(h=0x7A0)`.
+  - `tid=128` did **not** yet signal `0x630`; `tid=104` remained blocked in `NtWaitForSingleObject(0x630)` and `tid=108` (`UIXRender`) stayed in its idle `NtQueryPerformanceCounter` loop.
+- **CoreUiHle**: `ICoreUI=3`, `Handlers=8`, `Msgs enqueued/dispatched=290/287`, `vtable[28]=1011`.
+- **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all `nonZero=no`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+- **New COM miss & next blocker**:
+  - Zero new unimplemented syscalls (`unimpl_nt=0`, `win32k=9`).
+  - Immediately after reading `DefaultLayouts.xml`, `StartMenu.dll+0xf78c8` called `CoCreateInstance({88D96A07-F192-11D4-A65F-0040963251E5}, ctx=0x1)` (`CLSID_XMLSchemaCache60`, also in `msxml6.dll`) on both the file and fallback XML paths, which hit the `REGDB_E_CLASSNOTREG` default and triggered the `NtRaiseException` (`0xC0000002`) loop on `tid=128` before signaling `0x630`.
+  - Next step: allow `CLSID_XMLSchemaCache60` (or all non-overridden `CLSCTX_INPROC_SERVER` CLSIDs) to fall through via the `combase.dll!CoCreateInstance` trampoline so `msxml6.dll` completes schema validation and `DefaultLayouts.xml` parsing.

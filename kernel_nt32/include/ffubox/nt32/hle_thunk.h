@@ -34,6 +34,11 @@ public:
                              ThunkRegistry& thunks,
                              CpuBackend* cpu);
 
+    // Returns the executable Thumb-2 trampoline address that runs the original
+    // overwritten 8-byte prologue and jumps to export_va+8, or 0 if unavailable.
+    GuestAddr GetOriginalTrampoline(const std::string& dll_name,
+                                    const std::string& export_name) const;
+
 private:
     static std::string Normalize(const std::string& s);
 
@@ -41,6 +46,10 @@ private:
     // lower(dll_name) -> { lower(export_name) -> (original_name, handler) }
     std::unordered_map<std::string,
                        std::unordered_map<std::string, std::pair<std::string, ThunkFn>>> hooks_;
+    GuestAddr trampoline_page_va_ = 0;
+    uint32_t trampoline_next_off_ = 0;
+    // lower(dll_name) -> { lower(export_name) -> trampoline_va }
+    std::unordered_map<std::string, std::unordered_map<std::string, GuestAddr>> trampolines_;
 };
 
 } // namespace ffubox::nt32

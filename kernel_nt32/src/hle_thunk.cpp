@@ -4,10 +4,16 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <sstream>
 #include <vector>
 
 namespace ffubox::nt32 {
+
+namespace {
+constexpr GuestAddr kHleTrampolineBase = 0x7FB10000u; // 4 KB RWX between GDI table (..0x7FB10000) and CoreUiHle (0x7FB20000)
+constexpr uint32_t  kHleTrampolineSize = 0x00001000u;
+} // namespace
 
 std::string HleExportPatcher::Normalize(const std::string& s) {
     std::string out = s;
@@ -125,6 +131,14 @@ size_t HleExportPatcher::PatchMappedModule(const std::string& module_name,
         const uint32_t thunk_id = thunks.RegisterThunkAndGetId(
             norm_mod, hit->second.first, hit->second.second);
 
+        // Save original 8 bytes into a 16-byte Thumb-2 fallthrough trampoline:
+        //   +0..+7 : original 8 bytes of export_va
+        //   +8..+11: LDR.W PC, [PC, #0]  (0xF8DF, 0xF000)
+        //   +12..+15: (export_va + 8) | 1
+        uint8_t orig_bytes[8]{};
+        const bool read_orig_ok =
+            (arena.Read(export_va, orig_bytes, sizeof(orig_bytes)) == STATUS_SUCCESS);
+
         uint16_t hw[4]{};
         thumb2::EncodeMovw(12, static_cast<uint16_t>(thunk_id & 0xFFFFu), hw[0], hw[1]);
         hw[2] = thumb2::EncodeSvc(kSvcHleThunk);
@@ -139,15 +153,60 @@ size_t HleExportPatcher::PatchMappedModule(const std::string& module_name,
             cpu->InvalidateCache(export_va, sizeof(hw));
         }
 
+        GuestAddr tramp_va = 0;
+        if (read_orig_ok) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (trampoline_page_va_ == 0) {
+                if (arena.ReserveAndCommit(kHleTrampolineBase, kHleTrampolineSize,
+                                           kPageRead | kPageWrite | kPageExec) == STATUS_SUCCESS) {
+                    trampoline_page_va_ = kHleTrampolineBase;
+                    trampoline_next_off_ = 0;
+                }
+            }
+            if (trampoline_page_va_ != 0 && trampoline_next_off_ + 16u <= kHleTrampolineSize) {
+                tramp_va = trampoline_page_va_ + trampoline_next_off_;
+                trampoline_next_off_ += 16u;
+                uint8_t tramp_buf[16]{};
+                std::memcpy(tramp_buf + 0, orig_bytes, 8);
+                const uint16_t ldr_pc[2] = {0xF8DFu, 0xF000u};
+                std::memcpy(tramp_buf + 8, ldr_pc, 4);
+                const uint32_t resume_va = (export_va + 8u) | 1u;
+                std::memcpy(tramp_buf + 12, &resume_va, 4);
+                if (arena.WriteDirect(tramp_va, tramp_buf, sizeof(tramp_buf)) == STATUS_SUCCESS) {
+                    if (cpu != nullptr) {
+                        cpu->InvalidateCache(tramp_va, sizeof(tramp_buf));
+                    }
+                    trampolines_[norm_mod][norm_sym] = tramp_va;
+                } else {
+                    tramp_va = 0;
+                }
+            }
+        }
+
         std::ostringstream oss;
         oss << "Patched HLE export " << module_name << "!" << name_buf
             << " at 0x" << std::hex << export_va
-            << " (rva=0x" << func_rva << ", thunk_id=" << std::dec << thunk_id << ")";
+            << " (rva=0x" << func_rva << ", thunk_id=" << std::dec << thunk_id
+            << ", tramp=0x" << std::hex << tramp_va << ")";
         Logger::Instance().Log(LogTag::THUNK, oss.str());
         ++patched;
     }
 
     return patched;
+}
+
+GuestAddr HleExportPatcher::GetOriginalTrampoline(const std::string& dll_name,
+                                                  const std::string& export_name) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto mit = trampolines_.find(Normalize(dll_name));
+    if (mit == trampolines_.end()) {
+        return 0;
+    }
+    auto eit = mit->second.find(Normalize(export_name));
+    if (eit == mit->second.end()) {
+        return 0;
+    }
+    return eit->second;
 }
 
 } // namespace ffubox::nt32
