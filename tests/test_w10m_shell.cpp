@@ -76,6 +76,21 @@ public:
         return it->second.EnumSubkeys(subkey, out_subkeys);
     }
 
+    bool EnumValues(const std::string& hive,
+                    const std::string& subkey,
+                    std::vector<ValueEntry>& out_values) const override {
+        auto it = hives_.find(hive);
+        if (it == hives_.end()) return false;
+        std::vector<RegValueEntry> vals;
+        if (!it->second.EnumValues(subkey, vals)) return false;
+        out_values.clear();
+        out_values.reserve(vals.size());
+        for (auto& v : vals) {
+            out_values.push_back(ValueEntry{std::move(v.name), v.type, std::move(v.data)});
+        }
+        return true;
+    }
+
 private:
     std::unordered_map<std::string, RegfHive> hives_;
 };

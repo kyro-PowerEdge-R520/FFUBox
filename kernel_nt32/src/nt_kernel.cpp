@@ -2875,6 +2875,75 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         return STATUS_NOT_IMPLEMENTED;
     });
 
+    RegisterSyscall("NtEnumerateValueKey", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const uint32_t key_handle = ReadSyscallArg(ctx, 0);
+        const uint32_t index = ReadSyscallArg(ctx, 1);
+        const uint32_t info_class = ReadSyscallArg(ctx, 2);
+        const GuestAddr info_buf = ReadSyscallArg(ctx, 3);
+        const uint32_t info_len = ReadSyscallArg(ctx, 4);
+        const GuestAddr res_len_ptr = ReadSyscallArg(ctx, 5);
+        auto obj = LookupHandle(key_handle);
+        if (!obj || obj->kind != KernelHandleObject::Kind::RegistryKey) {
+            return STATUS_INVALID_HANDLE;
+        }
+        std::vector<IRegistryReader::ValueEntry> vals;
+        if (!reg_reader_ || !reg_reader_->EnumValues(obj->hive_name, obj->path_or_key, vals) ||
+            index >= vals.size()) {
+            return 0x8000001Au; // STATUS_NO_MORE_ENTRIES
+        }
+        const auto& val = vals[index];
+        const uint32_t name_bytes = static_cast<uint32_t>(val.name.size() * 2u);
+        const uint32_t data_bytes = static_cast<uint32_t>(val.data.size());
+        if (info_class == 0) { // KeyValueBasicInformation: TitleIndex(4), Type(4), NameLength(4), Name[]
+            const uint32_t needed = 12u + name_bytes;
+            if (res_len_ptr != 0) arena.WriteValue(res_len_ptr, needed);
+            if (info_buf == 0 || info_len < 12u) return STATUS_BUFFER_TOO_SMALL;
+            std::vector<uint8_t> out(std::min(info_len, needed), 0);
+            std::memcpy(out.data() + 4, &val.type, 4);
+            std::memcpy(out.data() + 8, &name_bytes, 4);
+            for (size_t i = 0; i < val.name.size() && 12u + i * 2u + 1u < out.size(); ++i) {
+                out[12u + i * 2u] = static_cast<uint8_t>(val.name[i]);
+            }
+            arena.WriteDirect(info_buf, out.data(), out.size());
+            return info_len < needed ? 0x80000005u : STATUS_SUCCESS;
+        }
+        if (info_class == 1) { // KeyValueFullInformation: TitleIndex(4), Type(4), DataOffset(4), DataLength(4), NameLength(4), Name[], [align4], Data[]
+            const uint32_t data_offset = (20u + name_bytes + 3u) & ~3u;
+            const uint32_t needed = data_offset + data_bytes;
+            if (res_len_ptr != 0) arena.WriteValue(res_len_ptr, needed);
+            if (info_buf == 0 || info_len < 20u) return STATUS_BUFFER_TOO_SMALL;
+            std::vector<uint8_t> out(std::min(info_len, needed), 0);
+            std::memcpy(out.data() + 4, &val.type, 4);
+            std::memcpy(out.data() + 8, &data_offset, 4);
+            std::memcpy(out.data() + 12, &data_bytes, 4);
+            std::memcpy(out.data() + 16, &name_bytes, 4);
+            for (size_t i = 0; i < val.name.size() && 20u + i * 2u + 1u < out.size(); ++i) {
+                out[20u + i * 2u] = static_cast<uint8_t>(val.name[i]);
+            }
+            if (data_bytes > 0 && out.size() > data_offset) {
+                const uint32_t copy_len = std::min(data_bytes, static_cast<uint32_t>(out.size() - data_offset));
+                std::memcpy(out.data() + data_offset, val.data.data(), copy_len);
+            }
+            arena.WriteDirect(info_buf, out.data(), out.size());
+            return info_len < needed ? 0x80000005u : STATUS_SUCCESS;
+        }
+        if (info_class == 2) { // KeyValuePartialInformation: TitleIndex(4), Type(4), DataLength(4), Data[]
+            const uint32_t needed = 12u + data_bytes;
+            if (res_len_ptr != 0) arena.WriteValue(res_len_ptr, needed);
+            if (info_buf == 0 || info_len < 12u) return STATUS_BUFFER_TOO_SMALL;
+            std::vector<uint8_t> out(std::min(info_len, needed), 0);
+            std::memcpy(out.data() + 4, &val.type, 4);
+            std::memcpy(out.data() + 8, &data_bytes, 4);
+            if (data_bytes > 0 && out.size() > 12u) {
+                const uint32_t copy_len = std::min(data_bytes, static_cast<uint32_t>(out.size() - 12u));
+                std::memcpy(out.data() + 12u, val.data.data(), copy_len);
+            }
+            arena.WriteDirect(info_buf, out.data(), out.size());
+            return info_len < needed ? 0x80000005u : STATUS_SUCCESS;
+        }
+        return 0x8000001Au;
+    });
+
     RegisterSyscall("NtEnumerateKey", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
         const uint32_t key_handle = ReadSyscallArg(ctx, 0);
         const uint32_t index = ReadSyscallArg(ctx, 1);

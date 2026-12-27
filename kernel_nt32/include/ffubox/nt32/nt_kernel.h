@@ -34,9 +34,19 @@ public:
                             const std::string& value_name,
                             uint32_t& out_type,
                             std::vector<uint8_t>& out_data) const = 0;
+    struct ValueEntry {
+        std::string name;
+        uint32_t type = 0;
+        std::vector<uint8_t> data;
+    };
     virtual bool EnumSubkeys(const std::string& /*hive*/,
                              const std::string& /*subkey*/,
                              std::vector<std::string>& /*out_subkeys*/) const {
+        return false;
+    }
+    virtual bool EnumValues(const std::string& /*hive*/,
+                            const std::string& /*subkey*/,
+                            std::vector<ValueEntry>& /*out_values*/) const {
         return false;
     }
 };

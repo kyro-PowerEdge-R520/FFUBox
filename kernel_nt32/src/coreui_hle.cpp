@@ -2212,9 +2212,39 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
     // to StartMenu.dll!InKidZone / IsLockdownActive / InAppCorner (StartPage.uix Rule #10).
     for (const char* kz_fn : {"Shell_IsKidZoneActive", "Shell_IsKidZoneEnabled"}) {
         hle.RegisterExportHook("shellchromeapi.dll", kz_fn, [this, kz_fn](ThunkCallContext& tc) {
+            const GuestAddr lr = tc.Cpu().Lr();
+            const std::string lr_sym = kernel_->SymbolizeAddress(lr);
+            // Phase 5C.36: Guard StartPage.uix (1380, 61) (StartPanoBackgroundPane rule at
+            // StartMenu.dll+0x141f90+0x5753) against null PanoramaBackgroundModel.PageAnimationContext
+            // when Panorama.uix (2324, 105) -> (363, 16) constructs StartPanoBackgroundPane during
+            // <Panorama> construction before StartPage.uix <Rules> (Rule #17) run.
+            if (lr_sym == "StartMenu.dll+0x50986") {
+                const GuestAddr sm_base = (lr & ~1u) - 0x50986u;
+                const GuestAddr uib_va = sm_base + 0x141f90u;
+                const GuestAddr site_va = uib_va + 0x5753u;
+                uint32_t uib_magic = 0;
+                uint8_t sig[16] = {};
+                static constexpr uint8_t kExpected[16] = {
+                    0x08, 0x10, 0x00, 0x14, 0x0a, 0x01, 0x08, 0x02,
+                    0x00, 0x14, 0xc0, 0x04, 0x10, 0xd2, 0x04, 0x29
+                };
+                const bool ok_magic = tc.Arena().ReadValue(uib_va, uib_magic) && uib_magic == 0x1a424955u;
+                const bool ok_sig = ok_magic &&
+                                    tc.Arena().Read(site_va, sig, sizeof(sig)) == STATUS_SUCCESS &&
+                                    std::memcmp(sig, kExpected, sizeof(sig)) == 0;
+                if (ok_sig) {
+                    const uint8_t ret_op = 0x29u;
+                    tc.Arena().WriteDirect(site_va, &ret_op, 1u);
+                    std::ostringstream guard_oss;
+                    guard_oss << "[HLE]   -> Guarded StartPage.uix (1380,61) at 0x"
+                              << std::hex << site_va << " (0x08 -> 0x29 Return)";
+                    Logger::Instance().Log(LogTag::THUNK, guard_oss.str());
+                    std::fprintf(stderr, "  %s\n", guard_oss.str().c_str());
+                }
+            }
             std::ostringstream oss;
             oss << "[HLE] shellchromeapi.dll!" << kz_fn
-                << "(lr=" << kernel_->SymbolizeAddress(tc.Cpu().Lr()) << ") -> FALSE (0)";
+                << "(lr=" << lr_sym << ") -> FALSE (0)";
             Logger::Instance().Log(LogTag::THUNK, oss.str());
             std::fprintf(stderr, "  %s\n", oss.str().c_str());
             tc.SetReturnU32(0u);

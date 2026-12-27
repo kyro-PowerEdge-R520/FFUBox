@@ -1237,3 +1237,27 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 - Because `StartPage.uix (1380, 61)` (`PanoramaBackgroundModel.PageAnimationContext.CustomAnimationPlaying = CustomNavigationAnimationHandle.Playing`) still dereferences null even when Rule #17 (`PanoramaBackgroundModel.PageAnimationContext = PageModel.PageAnimationContext`) runs before Rule #10, there are only two remaining causes to inspect in the next sprint:
   1. **`PageModel.PageAnimationContext` itself is `null`** when `StartPage.uix` runs (verify in `Main.uix` `0x1119` vs `0x112a` why `DefaultPage`'s `PageModel.PageAnimationContext = PageAnimationContext` either did not run or was overwritten with `null` before `StartPage` constructed — e.g. `UIXMobile!Page.uix` `PageAnimationContext` initialization or `InView`/`IsNavigating` trigger), **or**
   2. **`Panorama.uix (2324, 105) -> (363, 16)` constructs `StartPanoBackgroundPane` during `<Panorama>` construction (`0x53af`) before *any* `StartPage.uix` `<Rules>` run**, and on real W10M `Panorama.uix (2324, 105)` is gated on a property/state that differs in FFUBox.
+
+
+---
+
+## 46. Phase 5C.36 — `StartPage.uix (1380, 61)` Guard, `NtEnumerateValueKey`, and First Clean `StartHost.exe` Exit (`0x0`)
+
+### 1. Root-Cause Investigation & Fixes
+- **Iteration 1 — Cause A Confirmed & Guarded `StartPage.uix (1380, 61)`** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Verified from the live call order between `CoreUISessionClient::vtable[37]` (`DefaultPage` Rule #7) and `StartPage.uix (1380, 61)` (`0xE0554958`) that `StartPage.uix` Rule #10 (`Shell_IsKidZoneActive`) never executed before the crash — confirming **Cause A**: `Panorama.uix (2324, 105) -> (363, 16)` constructs `StartPanoBackgroundPane` during `<Panorama>` construction before `StartPage.uix` `<Rules>` (Rule #17) bind `PanoramaBackgroundModel.PageAnimationContext`.
+  - Added an exact 16-byte signature-guarded 1-byte UIB return (`0x08 -> 0x29 Return`) at `StartMenu.dll+0x141f90+0x5753` (`StartPage.uix (1380, 61)`) via `GuestArena::WriteDirect` when `Shell_IsKidZoneActive` is invoked from `StartMenu.dll+0x50986`.
+  - Completely cleared `0xE0554958` (zero Splash Markup Errors); `StartHost.exe` advanced into `dwrite.dll` font enumeration (`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts`) and hit `STATUS_HEAP_CORRUPTION` (`0xc0000374`) immediately after `NtEnumerateValueKey` returned `STATUS_NOT_IMPLEMENTED`.
+- **Iteration 2 — `NtEnumerateValueKey` Syscall & `IRegistryReader::EnumValues`** ([nt_kernel.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/nt_kernel.h), [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp), [test_w10m_shell.cpp](file:///Users/kyro/Downloads/FFUBox/tests/test_w10m_shell.cpp)):
+  - Added `IRegistryReader::ValueEntry` and `IRegistryReader::EnumValues` (wired to `RegfHive::EnumValues` in `RegfRegistryAdapter`).
+  - Implemented `NtEnumerateValueKey` supporting `KeyValueBasicInformation` (`0`), `KeyValueFullInformation` (`1`), and `KeyValuePartialInformation` (`2`) with proper `STATUS_BUFFER_TOO_SMALL` / `STATUS_BUFFER_OVERFLOW` / `STATUS_NO_MORE_ENTRIES` handling.
+  - Cleared `0xc0000374` completely; `StartHost.exe` loaded `dwrite.dll`, `msftedit.DLL`, `user32.dll`, and `d2d1.dll` (`103` modules total), dispatched `596/599` `CoreUiHle` messages, and exited cleanly with `exit=0x0` and `unimpl_nt=0`.
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=943`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=7664`, `unimpl_nt=0`, `win32k=11`, `modules=103`, `threads=13`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=8`, `Msgs enqueued/dispatched=599/596`, `vtable[28]=688`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all `nonZero=no`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+
+### 3. Next Blocker
+- `StartHost.exe` now completes startup cleanly (`exit=0x0`) without crashing, because `ICoreUI::vtable[28]` exits its message loop on idle before `UIXRender.dll` (which is already polling `IDXGISwapChain::GetFrameStatistics` / `GetLastPresentCount` on `tid=120`) receives a frame/VSync/activation trigger to issue its first `ClearRTV` / `Draw*` / `Present`.
