@@ -3723,8 +3723,15 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         const std::string port_name = ReadUnicodeString(port_name_ptr);
         if (out_handle_ptr == 0) return STATUS_INVALID_PARAMETER;
         const bool is_alpc = (std::strcmp(api_name, "NtAlpcConnectPort") == 0);
-        const bool is_csr_port = (ToLower(port_name).find("apiport") != std::string::npos ||
-                                  ToLower(port_name).find("csrss") != std::string::npos);
+        const std::string port_lower = ToLower(port_name);
+        if (is_alpc && port_lower.find("fontcacheport") != std::string::npos) {
+            std::ostringstream oss;
+            oss << "STUB " << api_name << "(\"" << port_name << "\") -> STATUS_ACCESS_DENIED (skip FontCache wait, fallback to local fonts)";
+            Logger::Instance().Log(LogTag::ALPC, oss.str());
+            return static_cast<NtStatus>(0xC0000022u); // STATUS_ACCESS_DENIED
+        }
+        const bool is_csr_port = (port_lower.find("apiport") != std::string::npos ||
+                                  port_lower.find("csrss") != std::string::npos);
         KernelHandleObject obj;
         obj.kind = KernelHandleObject::Kind::Port;
         obj.path_or_key = port_name;

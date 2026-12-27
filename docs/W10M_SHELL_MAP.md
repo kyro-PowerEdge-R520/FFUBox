@@ -1261,3 +1261,25 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - `StartHost.exe` now completes startup cleanly (`exit=0x0`) without crashing, because `ICoreUI::vtable[28]` exits its message loop on idle before `UIXRender.dll` (which is already polling `IDXGISwapChain::GetFrameStatistics` / `GetLastPresentCount` on `tid=120`) receives a frame/VSync/activation trigger to issue its first `ClearRTV` / `Draw*` / `Present`.
+
+
+---
+
+## 47. Phase 5C.37 — `dwrite.dll` `FontCachePort` Fault Diagnosis & Local-Font Fallback
+
+### 1. Root-Cause Investigation & Fixes
+- **Baseline Inspection**:
+  - Inspected `coreui_hle.cpp`, `d3d11_hle.cpp`, and the baseline `test_w10m_shell` log, discovering that `StartHost.exe` was **not** exiting cleanly via `ICoreUI::vtable[28]` (`vtable[29]` was never called); instead, `tid=104` hit a **`Memory fault (write32) at VA=0x0` (`PC=UIXRender.dll+0x68d54`, `LR=dwrite.dll+0xa6fc6`)** immediately after `dwrite.dll+0xaf826` sent 3 ALPC requests to `\BaseNamedObjects\FontCachePort` and received a zeroed `STATUS_SUCCESS` stub reply from `NtAlpcSendWaitReceivePort`.
+  - Confirmed `d3d11_hle.cpp` `IDXGISwapChain::GetFrameStatistics` (`slot 16`) already returns `S_OK` with advancing `SyncRefreshCount` / `SyncQPCTime` and `GetLastPresentCount` (`slot 17`) returns `S_OK` while `UIXRender.dll` (`tid=120`) polls waiting for `tid=104` to finish initializing DirectWrite and submit its first frame.
+- **Iteration 1 & 2 — `NtAlpcConnectPort("\BaseNamedObjects\FontCachePort")` Rejection** ([nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp)):
+  - Updated `NtAlpcConnectPort` to reject `\BaseNamedObjects\FontCachePort` (`STATUS_OBJECT_NAME_NOT_FOUND` in Iteration 1, `STATUS_ACCESS_DENIED` `0xC0000022` in Iteration 2) instead of handing `dwrite.dll` a fake connected port handle.
+  - Completely eliminated the `dwrite.dll` / `UIXRender.dll+0x68d54` null-write fault (`CPU LastError: <none>`, `Run returned: true`, ran to full watchdog timeout with `12906` syscalls and `1706` `ICoreUI::vtable[28]` enters).
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=932`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `Watchdog timeout=yes`, `CPU LastError=<none>`, `syscalls=12906`, `unimpl_nt=0`, `win32k=9`, `modules=100`, `threads=13`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=8`, `Msgs enqueued/dispatched=495/471`, `vtable[28]=1706`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all `nonZero=no`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+
+### 3. Next Blocker
+- When `NtAlpcConnectPort("\BaseNamedObjects\FontCachePort")` fails (with either `0xC0000034` or `0xC0000022`), `dwrite.dll` on `tid=104` calls `NtOpenEvent` -> `NtCreateEvent` -> `NtWaitForSingleObject(0x8e0)` waiting for the FontCache service-ready event, stalling `tid=104` before it can finish font initialization and submit the first UI frame to `UIXRender.dll`. Next sprint should either return `STATUS_PORT_DISCONNECTED` (`0xC0000037`) from `NtAlpcSendWaitReceivePort` on `FontCachePort` (so `dwrite.dll` skips the service-start wait and falls back to local fonts immediately) or signal the FontCache-ready event.
