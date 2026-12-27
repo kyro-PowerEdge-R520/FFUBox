@@ -98,6 +98,18 @@ private:
         std::chrono::steady_clock::time_point created_at{};
     };
 
+    struct PageClientState {
+        uint32_t page_id = 0;
+        GuestAddr user_data = 0; // Page* (from vtable[14], returned by vtable[13])
+        GuestAddr listener = 0;  // Page+0x20 COM callback interface (from vtable[3])
+    };
+
+    struct SessionClientState {
+        GuestAddr owner_coreui = 0;
+        GuestAddr top_page_client = 0;
+        GuestAddr pending_page_client = 0;
+    };
+
     GuestAddr MakeFakeComObject(const char* tag, uint32_t num_slots);
     bool EmitDispatchLoopStub(GuestAddr stub_va, uint32_t pop_thunk_id);
     GuestAddr AllocMsgBuffer(uint32_t size);
@@ -137,6 +149,8 @@ private:
     std::unordered_map<uint32_t, SharedBuf> shared_bufs_;
     std::unordered_map<GuestAddr, std::shared_ptr<CoreUiQueue>> queues_;
     std::unordered_map<uint64_t, PendingMsg> pending_by_caller_;
+    std::unordered_map<GuestAddr, PageClientState> page_clients_;
+    std::unordered_map<GuestAddr, SessionClientState> session_clients_;
     std::unordered_map<std::string, uint32_t> slot_log_counts_;
 };
 

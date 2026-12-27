@@ -376,6 +376,7 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         if (std::strcmp(tag, "CoreUIConnection") == 0 ||
             std::strcmp(tag, "CoreUIClientWindow") == 0 ||
             std::strcmp(tag, "CoreUIHelper") == 0 ||
+            std::strcmp(tag, "CoreUIPageClient") == 0 ||
             std::strcmp(tag, "CoreUISession") == 0 ||
             std::strcmp(tag, "IVEEventDispatcher") == 0 ||
             std::strcmp(tag, "TileDataModelSvc_4661") == 0 ||
@@ -878,12 +879,71 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         return;
     }
 
+    if (std::strcmp(tag, "CoreUIPageClient") == 0) {
+        if (slot == 3) {
+            // CoreUIPageClient::vtable[3](this, listener_ptr) (UIXMobile.dll+0x16c00)
+            // Captures Page+0x20 COM callback interface (vtable 0x100021e4).
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                page_clients_[this_va].listener = a1;
+            }
+            std::ostringstream oss;
+            oss << "[HLE-COM]   -> CoreUIPageClient::vtable[3] page_client=0x"
+                << std::hex << this_va << " registered listener=0x" << a1 << " (S_OK)";
+            Logger::Instance().Log(LogTag::THUNK, oss.str());
+            std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 13) {
+            // CoreUIPageClient::vtable[13](this, &out_user_data) (UIXMobile.dll+0x173fe)
+            GuestAddr ud = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                auto it = page_clients_.find(this_va);
+                if (it != page_clients_.end()) ud = it->second.user_data;
+            }
+            if (a1 != 0) tc.Arena().WriteValue(a1, ud);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 14) {
+            // CoreUIPageClient::vtable[14](this, user_data) (UIXMobile.dll+0x16560)
+            // Stores Page* (r5) on this page client.
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                page_clients_[this_va].user_data = a1;
+            }
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 15) {
+            // CoreUIPageClient::vtable[15](this, &out_id) (UIXMobile.dll+0x1654e)
+            uint32_t id = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                auto& st = page_clients_[this_va];
+                if (st.page_id == 0) st.page_id = next_id_++;
+                id = st.page_id;
+            }
+            if (a1 != 0) tc.Arena().WriteValue(a1, id);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
     if (std::strcmp(tag, "CoreUIClientCreate") == 0 && slot == 12) {
         // CoreUIClientCreate::vtable[12](this, a1, a2, &out_obj) (UIXMobile.dll+0x16532)
-        const GuestAddr fake = MakeFakeComObject("CoreUIHelper", 32);
+        const GuestAddr fake = MakeFakeComObject("CoreUIPageClient", 32);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            page_clients_[fake] = PageClientState{};
+        }
         if (a3 != 0) tc.Arena().WriteValue(a3, fake);
         std::ostringstream oss;
-        oss << "[HLE-COM]   -> CoreUIClientCreate::vtable[12] created fake=0x"
+        oss << "[HLE-COM]   -> CoreUIClientCreate::vtable[12] created CoreUIPageClient=0x"
             << std::hex << fake << " -> *0x" << a3 << " (S_OK)";
         Logger::Instance().Log(LogTag::THUNK, oss.str());
         std::fprintf(stderr, "  %s\n", oss.str().c_str());
@@ -906,6 +966,7 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             if (it != coreui_by_thread_.end()) {
                 owner_coreui = it->second;
             }
+            session_clients_[fake_client].owner_coreui = owner_coreui;
         }
         GuestAddr cb_vtbl = 0;
         GuestAddr cb_fn4 = 0;
@@ -1019,6 +1080,106 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         // CoreUISessionClient::vtable[28](this, &out_args_str) (UIXMobile.dll+0x18410)
         // Optional LPCWSTR launch args/entry string; NULL is safely handled by 0x10014e10.
         if (a1 != 0) tc.Arena().WriteValue(a1, uint32_t{0});
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "CoreUISessionClient") == 0 && slot == 32) {
+        // CoreUISessionClient::vtable[32](this, &out_top_page_client) (UIXMobile.dll+0x173ec)
+        GuestAddr top_page = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = session_clients_.find(this_va);
+            if (it != session_clients_.end()) {
+                top_page = it->second.top_page_client;
+            }
+        }
+        if (a1 != 0) tc.Arena().WriteValue(a1, top_page);
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "CoreUISessionClient") == 0 && slot == 10) {
+        // CoreUISessionClient::vtable[10](this, page_client) (UIXMobile.dll+0x17686)
+        // Pushes a page client onto the session stack; activated on vtable[6] Commit.
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto& sc = session_clients_[this_va];
+            sc.top_page_client = a1;
+            sc.pending_page_client = a1;
+        }
+        std::ostringstream oss;
+        oss << "[HLE-COM]   -> CoreUISessionClient::vtable[10] session_client=0x"
+            << std::hex << this_va << " pushed page_client=0x" << a1 << " (S_OK)";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "CoreUISessionClient") == 0 && slot == 6) {
+        // CoreUISessionClient::vtable[6](this) (UIXMobile.dll+0x17110)
+        // Commits pending page navigation: invokes Page+0x20 listener callbacks
+        // slot[5] (OnPageLoaded/Activate: 1->3->4, loads UI, sets Session->CurrentPage),
+        // slot[4] (OnNavigatingTo: sets Session+0x48=PageId, Frame->vtable[25]/[30](1)),
+        // slot[3] (OnNavigatedTo: sets Page+0x74=1, Frame->vtable[22]/[29]/[30](0)).
+        GuestAddr pending_page = 0;
+        GuestAddr listener = 0;
+        GuestAddr owner_coreui = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto sit = session_clients_.find(this_va);
+            if (sit != session_clients_.end()) {
+                pending_page = sit->second.pending_page_client;
+                sit->second.pending_page_client = 0;
+                owner_coreui = sit->second.owner_coreui;
+            }
+            if (owner_coreui == 0) {
+                auto cit = coreui_by_thread_.find(CurrentCallerKey());
+                if (cit != coreui_by_thread_.end()) {
+                    owner_coreui = cit->second;
+                }
+            }
+            if (pending_page != 0) {
+                auto pit = page_clients_.find(pending_page);
+                if (pit != page_clients_.end()) {
+                    listener = pit->second.listener;
+                }
+            }
+        }
+        GuestAddr cb_vtbl = 0;
+        GuestAddr cb_fn5 = 0;
+        GuestAddr cb_fn4 = 0;
+        GuestAddr cb_fn3 = 0;
+        if (listener != 0 && tc.Arena().ReadValue(listener, cb_vtbl) && cb_vtbl != 0) {
+            tc.Arena().ReadValue(cb_vtbl + 20u, cb_fn5);
+            tc.Arena().ReadValue(cb_vtbl + 16u, cb_fn4);
+            tc.Arena().ReadValue(cb_vtbl + 12u, cb_fn3);
+        }
+        if (owner_coreui != 0 && listener != 0) {
+            const GuestAddr fns[3] = {cb_fn5, cb_fn4, cb_fn3};
+            for (GuestAddr fn : fns) {
+                if (fn != 0) {
+                    QueuedTask t;
+                    t.target_coreui = owner_coreui;
+                    t.target_handler_id = 0;
+                    t.callback_fn = fn & ~1u;
+                    t.callback_ctx = listener;
+                    t.buf_va = 0;
+                    t.msg_size = 0;
+                    EnqueueTask(t);
+                }
+            }
+        }
+        std::ostringstream oss;
+        oss << "[HLE-COM]   -> CoreUISessionClient::vtable[6] commit page_client=0x"
+            << std::hex << pending_page << " listener=0x" << listener
+            << " owner=0x" << owner_coreui
+            << " cb_fn5=" << kernel_->SymbolizeAddress(cb_fn5)
+            << " cb_fn4=" << kernel_->SymbolizeAddress(cb_fn4)
+            << " cb_fn3=" << kernel_->SymbolizeAddress(cb_fn3) << " (S_OK)";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
         tc.SetReturnU32(S_OK);
         return;
     }

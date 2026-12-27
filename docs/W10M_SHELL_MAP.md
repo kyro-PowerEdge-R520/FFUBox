@@ -806,3 +806,41 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 - **CoreUiHle**: `ICoreUI=3`, `Handlers=8`, `Msgs enqueued/dispatched=274/274`, `vtable[28]=1001`.
 - **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all zero-filled), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `Blend/DS/RS/Samp=4/1/1/1`.
 - **Unimplemented syscalls / COM / WinRT**: `0` NT unimpls, `0` win32k unimpls, `0` new `CoCreateInstance` or WinRT activation misses.
+
+
+## 32. Phase 5C.20 — `CoreUIPageClient` Listener Capture & Page Activation Dispatch
+
+### 1. Disassembly & Interface Mapping (`UIXMobile.dll`)
+- **`CoreUIClientCreate::vtable[12]` (`UIXMobile.dll+0x16532`)**: Creates the per-page CoreUI client object (stored at `[Page+0x4c]`, previously tagged `CoreUIHelper`, now split into `CoreUIPageClient`).
+- **`CoreUIPageClient` configuration & context**:
+  - `vtable[15](this, &out_id)` (`+0x1654e`): Allocates/returns the page ID stored at `[Page+0x50]`.
+  - `vtable[14](this, Page*)` (`+0x16560`): Stores the guest `Page*` user-data pointer (`r5`).
+  - `vtable[13](this, &out_user_data)` (`+0x173fe`): Reads back the stored `Page*` user-data pointer.
+  - `vtable[3](this, Page+0x20)` (`+0x16c00`, inside `0x10016be8`): Registers the guest page callback COM interface (`Page+0x20`, vtable `0x100021e4`), then transitions the page state machine (`Page+0x90`) to state `1`.
+- **`CoreUISessionClient` page stack & commit**:
+  - `vtable[32](this, &out_top_page_client)` (`+0x173ec`): Queries the current top `CoreUIPageClient` (returns `NULL` before any page is pushed).
+  - `vtable[10](this, page_client)` (`+0x17686`): Pushes `page_client` (`[Page+0x4c]`) onto the session stack.
+  - `vtable[6](this)` (`+0x17110`): Commits/activates the pending page navigation.
+- **Guest `Page+0x20` callback vtable (`0x100021e4`)**:
+  - `slot[5]` (`UIXMobile.dll+0x161e9` -> posts `0x100161ad` -> `0x10016c5c`): Page load/activation — checks state transition `1 -> 3`, loads the page UI (`0x10015bf0`), runs `0x10015a64`/`0x10015aac` (`1 -> 3 -> 4`), sets `Page+0x75 |= 0x80` (`0x100153cc`), and sets `Session->CurrentPage = Page` (`0x10017458`).
+  - `slot[4]` (`UIXMobile.dll+0x16269` -> posts `0x10016245` -> `0x1001552c`): Navigating-to transition — sets `Session+0x48 = Page+0x50`, notifies `Frame->vtable[25]` and `Frame->vtable[30](1)`.
+  - `slot[3]` (`UIXMobile.dll+0x162c5` -> posts `0x10016291` -> `0x10015770`): Navigated-to/show — sets `Page+0x74 = 1` (`0x10015fa0`), notifies `Frame->vtable[22]/[29]/[30](0)`.
+
+### 2. Implementation
+- [coreui_hle.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/coreui_hle.h) & [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp):
+  - Added `PageClientState` and `SessionClientState` tracking maps in `CoreUiHle`.
+  - Split `CoreUIClientCreate::vtable[12]` onto a dedicated `CoreUIPageClient` COM object (`slot[0]` QI enabled, `slot[3]` captures `listener`, `slot[13]`/`slot[14]` get/set `user_data`, `slot[15]` assigns stable `page_id`).
+  - Implemented `CoreUISessionClient::vtable[32]` (returns `top_page_client`), `vtable[10]` (records `top_page_client` & `pending_page_client`), and `vtable[6]` (enqueues `listener` `slot[5]`, `slot[4]`, `slot[3]` on `owner_coreui` / `tid=104`).
+
+### 3. Results (`test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=920`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0xf0554958` (`0xF0 + "UIX"`), `syscalls=3314`, `unimpl_nt=0`, `win32k=9`, `modules=96` (+4), `threads=6`.
+- **Page activation & `DefaultPage` progress**:
+  - `CoreUIPageClient` `0x7fb30c00` captured `listener=0x10ccc78` (`Page+0x20`), `CoreUISessionClient::vtable[10]` pushed `0x7fb30c00`, and `CoreUISessionClient::vtable[6]` enqueued `cb_fn5=UIXMobile.dll+0x161e8`, `cb_fn4=UIXMobile.dll+0x16268`, `cb_fn3=UIXMobile.dll+0x162c4` on `owner=0x7fb21000` (`tid=104`).
+  - Firing the page callbacks unblocked `DefaultPage` instantiation: `AppChromeAPI.dll+0x8790` called `CoreUIConnection::vtable[13]`, `UIXMobile.dll+0x15156` called `CoreUIPageClient::vtable[6]`, `Windows.UI.Core.CoreWindow` was activated (loading `CoreApplicationShim.dll`, `Windows.UI.dll`, and `dcomp.dll`), and `PageStack.uix (56, 34)` progressed deep into `Page.uix` -> `Label.uix` -> `Styles.uix` -> `res://UIXMobileRes!SplashStrings.uix (37, 28)`.
+- **Next blocker**:
+  - `SplashStrings.uix (37, 28)` calls `LoadStringW(uixmobileres.dll, 20000)`. `ntdll` opens `\??\C:\Windows\System32\en-US\UIXMobileRes.DLL.mui` (3072 bytes, which exists and contains the string table), maps it via `NtCreateSection(image=no)` + `NtMapViewOfSection` at `0x03900000`, and then calls **`NtQueryVirtualMemory(addr=0x3900000, class=0x3 [MemoryRegionInformation], len=0x14)`**, which returns `0xC000000D` (`STATUS_INVALID_PARAMETER`).
+  - Because `class=3` fails, `ntdll` immediately unmaps `en-US\UIXMobileRes.DLL.mui`, falls back to `en\UIXMobileRes.DLL.mui` (`0xC0000034`), and fails `LoadStringW` with `Error: Failed to load string with ID 20000 from module uixmobileres.dll`, causing `StartHost.exe` to exit with `0xf0554958`.
+- **CoreUiHle**: `ICoreUI=3`, `Handlers=8`, `Msgs enqueued/dispatched=284/283` (+10/+9), `vtable[28]=338`.
+- **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all zero-filled), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+- **Unimplemented syscalls / COM / WinRT**: `0` NT unimpls, `0` win32k unimpls, `0` new `CoCreateInstance` or WinRT activation misses.
