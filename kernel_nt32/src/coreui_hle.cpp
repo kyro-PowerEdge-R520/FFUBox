@@ -16,13 +16,18 @@ namespace {
 constexpr GuestAddr kFakeComPoolBase   = 0x7FB20000u; // Free slot between GDI table (..0x7FB10000) and worker TEBs (0x7FC00000..)
 constexpr uint32_t  kFakeComPoolSize   = 0x000A0000u; // 640 KB total (0x7FB20000..0x7FBC0000)
 constexpr GuestAddr kDispatchLoopVa    = kFakeComPoolBase + 0x200u;
+constexpr GuestAddr kAgileResolveVa    = kFakeComPoolBase + 0x240u;
+constexpr GuestAddr kAgileAddRefVa     = kFakeComPoolBase + 0x280u;
 constexpr uint32_t  kComObjPoolEndOff  = 0x00040000u; // 0x7FB21000..0x7FB5FFFF
 constexpr GuestAddr kMsgBufPoolBase    = kFakeComPoolBase + kComObjPoolEndOff;
 constexpr uint32_t  kMsgBufPoolSize    = kFakeComPoolSize - kComObjPoolEndOff; // 384 KB ring (0x7FB60000..0x7FBBFFFF)
 
 constexpr uint32_t S_OK                 = 0x00000000u;
+constexpr uint32_t S_FALSE              = 0x00000001u;
 constexpr uint32_t E_NOINTERFACE        = 0x80004002u;
+constexpr uint32_t E_POINTER            = 0x80004003u;
 constexpr uint32_t E_ABORT              = 0x80004004u;
+constexpr uint32_t E_INVALIDARG         = 0x80070057u;
 
 } // namespace
 
@@ -376,7 +381,8 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             std::strcmp(tag, "TileDataModelSvc_4661") == 0 ||
             std::strcmp(tag, "TileDataModelSvc_4B6C") == 0 ||
             std::strcmp(tag, "TileDataModelObj") == 0 ||
-            std::strcmp(tag, "TileDataModelSubObj") == 0) {
+            std::strcmp(tag, "TileDataModelSubObj") == 0 ||
+            std::strcmp(tag, "IAgileReference") == 0) {
             if (a2 != 0) tc.Arena().WriteValue(a2, this_va);
             tc.SetReturnU32(S_OK);
             return;
@@ -1181,6 +1187,17 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         return;
     }
 
+    if (std::strcmp(tag, "TileDataModelSubObj") == 0 && slot == 3) {
+        // TileDataModelSubObj::vtable[3](this, IOut** ppItem [r1])
+        // Enumerator Next() at StartMenu.dll+0x82d10: returns S_OK (0) for next item,
+        // S_FALSE (1) to end enumeration cleanly without dereferencing *ppItem.
+        if (a1 != 0) {
+            tc.Arena().WriteValue(a1, static_cast<uint32_t>(0));
+        }
+        tc.SetReturnU32(S_FALSE);
+        return;
+    }
+
     tc.SetReturnU32(S_OK);
 }
 
@@ -1208,6 +1225,11 @@ GuestAddr CoreUiHle::MakeFakeComObject(const char* tag, uint32_t num_slots) {
         if (is_coreui && slot == 28 && dispatch_loop_va_ != 0) {
             // Point directly at the Thumb-2 dispatch loop stub (with Thumb bit set).
             arena_->WriteValue(vtbl_va + slot * 4u, dispatch_loop_va_ | 1u);
+            continue;
+        }
+        if (std::strcmp(tag, "IAgileReference") == 0 && slot == 3) {
+            // IAgileReference::Resolve(this, riid, ppv) -> tail-call pUnk->QueryInterface(riid, ppv)
+            arena_->WriteValue(vtbl_va + slot * 4u, kAgileResolveVa | 1u);
             continue;
         }
         const std::string sym = std::string(tag) + "_slot" + std::to_string(slot);
@@ -1243,8 +1265,44 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
         return false;
     }
     dispatch_loop_va_ = kDispatchLoopVa;
+
+    // Phase 5C.18: Emit Thumb-2 stubs for IAgileReference::Resolve and RoGetAgileReference AddRef.
+    // kAgileResolveVa: [this+4] = pUnk; tail-calls pUnk->QueryInterface(pUnk, riid, ppv).
+    {
+        const uint16_t resolve_hw[14] = {
+            0x6840u, // ldr  r0, [r0, #4]
+            0xB118u, // cbz  r0, +0x0C
+            0x6803u, // ldr  r3, [r0, #0]
+            0x681Bu, // ldr  r3, [r3, #0]
+            0x4718u, // bx   r3
+            0xBF00u, // nop
+            0x2000u, // movs r0, #0
+            0x6010u, // str  r0, [r2, #0]
+            0x4801u, // ldr  r0, [pc, #4]  -> 0x18 (E_POINTER)
+            0x4770u, // bx   lr
+            0xBF00u, // nop
+            0xBF00u, // nop
+            0x4003u, // .word E_POINTER (low)
+            0x8000u, // .word E_POINTER (high)
+        };
+        arena.WriteDirect(kAgileResolveVa, resolve_hw, sizeof(resolve_hw));
+
+        // kAgileAddRefVa: r0 = pUnk, r1 = orig_lr; calls pUnk->AddRef(), returns S_OK to orig_lr.
+        const uint16_t addref_hw[8] = {
+            0xB40Au, // push {r1, r3}
+            0x6803u, // ldr  r3, [r0, #0]
+            0x685Bu, // ldr  r3, [r3, #4]
+            0x4798u, // blx  r3
+            0x2000u, // movs r0, #0
+            0xBC0Au, // pop  {r1, r3}
+            0x4708u, // bx   r1
+            0xBF00u, // nop
+        };
+        arena.WriteDirect(kAgileAddRefVa, addref_hw, sizeof(addref_hw));
+    }
+
     if (auto* cpu = kernel.Cpu()) {
-        cpu->InvalidateCache(dispatch_loop_va_, 32);
+        cpu->InvalidateCache(dispatch_loop_va_, 0x100u);
     }
 
     auto& hle = kernel.HlePatcher();
@@ -1253,6 +1311,44 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
     // which StartMenu's FAIL_FAST path (entrypoint.cpp:0xf0) turns into __fastfail(7).
     hle.RegisterExportHook("combase.dll", "CoInitializeSecurity", [](ThunkCallContext& tc) {
         tc.SetReturnU32(0); // S_OK
+    });
+
+    // Phase 5C.18: real combase RoGetAgileReference initializes RPC/RPCSS (mapping rpcss.dll)
+    // and fails with E_OUTOFMEMORY (0x8007000E), causing PhoneSharedModelInitialization
+    // (sharedstartmodel.cpp:693 / StartMenu.dll+0x81b16) to __fastfail(7).
+    hle.RegisterExportHook("combase.dll", "RoGetAgileReference", [this](ThunkCallContext& tc) {
+        const uint32_t options = tc.ReadArgU32(0);
+        const GuestAddr riid_va = tc.ReadArgU32(1);
+        const GuestAddr p_unk = tc.ReadArgU32(2);
+        const GuestAddr pp_agile = tc.ReadArgU32(3);
+        const GuestAddr orig_lr = tc.Cpu().Lr();
+
+        if (pp_agile == 0) {
+            tc.SetReturnU32(E_POINTER);
+            return;
+        }
+        if (p_unk == 0) {
+            tc.Arena().WriteValue(pp_agile, static_cast<uint32_t>(0));
+            tc.SetReturnU32(E_INVALIDARG);
+            return;
+        }
+
+        const GuestAddr fake = MakeFakeComObject("IAgileReference", 4);
+        tc.Arena().WriteValue(fake + 4u, p_unk);
+        tc.Arena().WriteValue(pp_agile, fake);
+
+        std::ostringstream oss;
+        oss << "[HLE-COM] RoGetAgileReference(opts=0x" << std::hex << options
+            << ", riid=0x" << riid_va << ", pUnk=0x" << p_unk
+            << ", lr=" << kernel_->SymbolizeAddress(orig_lr)
+            << ") -> 0x" << fake << " (S_OK)";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+
+        // AddRef pUnk via guest trampoline before returning S_OK to orig_lr.
+        tc.Cpu().r[0] = p_unk;
+        tc.Cpu().r[1] = orig_lr;
+        tc.Cpu().SetLr(kAgileAddRefVa | 1u);
     });
 
     // Phase 5C.13: StartMenu's PhoneSharedModelInitialization (sharedstartmodel.cpp:0x2b0 ->

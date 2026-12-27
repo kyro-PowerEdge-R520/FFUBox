@@ -748,3 +748,35 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 - **CoreUiHle**: `ICoreUI=2`, `Handlers=8`, `Msgs enqueued/dispatched=230/230`, `vtable[28]=957`.
 - **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all zero-filled), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `Blend/DS/RS/Samp=4/1/1/1`.
 - **Unimplemented syscalls / COM / WinRT**: `0` NT unimpls, `0` win32k unimpls, no new `CoCreateInstance` or WinRT activation misses.
+
+
+## 30. Phase 5C.18 — `RoGetAgileReference` HLE & `TileDataModelSubObj::vtable[3]` (`S_FALSE`)
+
+### 1. Root-Cause Analysis (`StartMenu.dll`)
+- **`tid=120` `__fastfail(7)` at `StartMenu.dll+0x9449c`**:
+  - `[FASTFAIL-STACK]` reported `HRESULT = 0x8007000E` (`E_OUTOFMEMORY`), WIL source `shell\shellcore\sharedmodel\lib\sharedstartmodel.cpp` line `693` (`0x2b5`), return RVA `StartMenu.dll+0x81c68` (`0x2431c69`), inside `\PhoneSharedModelInitialization`.
+  - Disassembly of `StartMenu.dll+0x81b0a..0x81b2e` revealed `api-ms-win-core-com-l1-1-1.dll!RoGetAgileReference(0, &IID_{3c3e2f65-0718-4330-8d68-5aef45fcc333}, pUnk, &sp[8])` at `+0x81b16` (branching on `< 0` to `FAIL_FAST_IF_FAILED` at `+0x81c5a`). Unhooked `combase.dll!RoGetAgileReference` triggered RPC/RPCSS initialization (mapping `rpcss.dll`, probing `Rpc`/`ComputerName` keys, `NtOpenEvent`, `NtDelayExecution`) and returned `E_OUTOFMEMORY`.
+- **`tid=124` NULL read at `StartMenu.dll+0x82eb4`**:
+  - Disassembly of `StartMenu.dll+0x82d00..0x82d40` showed an enumeration loop calling `TileDataModelSubObj::vtable[3](this, IOut** ppItem [r1])` at `+0x82d10` followed by `cbz r0, +0x82d2c`. Returning stub `S_OK` (`0`) with `*ppItem == 0` entered `+0x82d2c` -> `+0x82f38` -> `+0x82ea8`, where `ldr r3, [r5]` (`+0x82ec4`, basic block `+0x82eb4`) dereferenced `NULL` (`R1=0x0`). Returning `S_FALSE` (`1`) with `*ppItem = 0` skips `+0x82d2c` and exits cleanly with `S_OK`.
+
+### 2. Implementation
+- [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp):
+  - Emitted two Thumb-2 stubs in `kFakeComPoolBase`:
+    - `kAgileResolveVa` (`+0x240`): `IAgileReference::Resolve(this, riid, ppv)` loads `pUnk` from `[this+4]` and tail-calls `pUnk->QueryInterface(pUnk, riid, ppv)` (or returns `E_POINTER` if null).
+    - `kAgileAddRefVa` (`+0x280`): guest trampoline called on return from `RoGetAgileReference` to invoke `pUnk->AddRef()` and return `S_OK` to the original `LR`, keeping real guest COM objects alive after local `ComPtr` release.
+  - Registered `combase.dll!RoGetAgileReference` HLE hook creating a 4-slot fake `IAgileReference` (slot 3 -> `kAgileResolveVa | 1`, `[obj+4] = pUnk`) and redirecting return via `kAgileAddRefVa | 1`.
+  - Updated `TileDataModelSubObj::vtable[3]` to write `0` to `*a1` and return `S_FALSE` (`1`).
+
+### 3. Results (`test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=920`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=3317`, `unimpl_nt=0`, `win32k=9`, `modules=93` (+1: `werapiexthost.dll`), `threads=6` (+1: `tid=128` at `StartMenu.dll+0x7544c`).
+- **`tid=120` (`PhoneSharedModelInitialization` / `StartLayoutInitializationStatics`)**:
+  - **Finished cleanly!** `RoGetAgileReference` succeeded 4 times (`StartMenu.dll+0x81b18`, `+0x827f8`, `+0x820e0`, `+0x82198`), `tid=120` signaled completion (`NtSetEvent(0x514)`), and parked in `NtWaitForMultipleObjects`.
+- **`tid=124`**:
+  - Exited the `TileDataModelSubObj::vtable[3]` enumeration loop cleanly (`S_FALSE` -> `Release`), then progressed into `VEEventDispatcher.dll+0x16f96` (`LR=0x2376f97`) and hit a NULL read (`VA=0x0`) at `SHCORE.dll+0x15e88` (`PC=0x1af5e88`, `R0=0x0`).
+- **UI thread (`tid=104`) & next blocker**:
+  - Unblocked after `PhoneSharedModelInitialization` completed, resolved the `IAgileReference` wrappers, ran `StartLayoutInitializationStatics`, called `CoreUISessionClient::vtable[38]` (`lr=UIXMobile.dll+0x17186`), spawned `tid=128` (which parked cleanly), created a 3rd `ICoreUI` instance, and loaded the UIX markup tree (`res://StartMenu!Main.uix` -> `res://UIXMobile!Frame.uix` -> `res://UIXMobile!PageStack.uix`).
+  - **Next blocker**: UIX Splash Markup Error at `res://UIXMobile!PageStack.uix (105, 22)`: `Error: Directory: No entry for 'res://StartMenu!Main.uix#Frame' found in DestinationToUIMap`, causing `StartHost.exe` to load `werapiexthost.dll` and exit cleanly (`exit=0x0`).
+- **CoreUiHle**: `ICoreUI=3` (+1), `Handlers=8`, `Msgs enqueued/dispatched=274/274` (+44), `vtable[28]=321`.
+- **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all zero-filled), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `Blend/DS/RS/Samp=4/1/1/1`.
+- **Unimplemented syscalls / COM / WinRT**: `0` NT unimpls, `0` win32k unimpls, `0` new `CoCreateInstance` or WinRT activation misses.
