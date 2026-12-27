@@ -658,4 +658,23 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
   - **New unimplemented syscall**: `SSN=0x0119` `NtOpenSemaphore` (`count=1`, `first_caller=KERNELBASE.dll+0xc822a`, called on `tid=124`).
   - **Next blocker**: Implement `NtOpenSemaphore` (`SSN=0x0119`) and inspect why `tid=120` blocks in `NtWaitForMultipleObjects(2)` after `NtAssociateWaitCompletionPacket` while `StartHost` runs idle with 0 draws/Presents.
 
+## 26. Phase 5C.14 — `NtOpenSemaphore` (`SSN=0x0119`) & `tid=120`/`tid=124` Unblock
+
+### 1. Implementation
+- [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp): Implemented `NtOpenSemaphore(PHANDLE SemaphoreHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes)` (`SSN=0x0119`), matching the named-object lookup pattern of `NtOpenEvent`/`NtCreateSemaphore`: logs the requested semaphore name, searches `handles_` case-insensitively for `KernelHandleObject::Kind::Semaphore`, returns `STATUS_OBJECT_NAME_NOT_FOUND` (`0xC0000034`) if not found, or duplicates the handle into `*SemaphoreHandle` and returns `STATUS_SUCCESS`.
+
+### 2. Results (`test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=920`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=6022`, `unimpl_nt=0`, `win32k=9`, `modules=91`, `threads=5`.
+- **`tid=124` (`NtOpenSemaphore`)**: Requested `"ComTaskPool:100"`, received `STATUS_OBJECT_NAME_NOT_FOUND` (`0xC0000034`), fell back to `NtCreateSemaphore` (`S_OK`), allocated a page (`0x1194000`), registered wait completion packet `0x550 -> 0x134`, signaled events `0x53C` and `0x534` (waking `tid=120`), and entered `NtWaitForMultipleObjects(2)` (later woken when `tid=120` signaled `0x538`, then made `IVEEventDispatcher` calls and waited until `STATUS_TIMEOUT` at shutdown).
+- **`tid=120` unblock & new fast-fail**: `tid=120` is no longer stuck in `NtWaitForMultipleObjects(2)`—its wait returned `STATUS_SUCCESS` (`0x00000000`) immediately once `tid=124` signaled `0x534`. `tid=120` then called `NtSubscribeWnfStateChange` and `CoCreateInstance`:
+  - `CLSID_VEEventDispatcher` -> `S_OK` (`0x7fb2a800`)
+  - `{4B6C85F1-A6D9-433A-9789-89EA153626ED}` (`lr=StartMenu.dll+0x763a2`) -> `REGDB_E_CLASSNOTREG` (`0x80040154`)
+  - `{4661626C-9F41-40A9-B3F5-5580E80CB347}` (`lr=StartMenu.dll+0x764b6`) -> `REGDB_E_CLASSNOTREG` (`0x80040154`)
+  - The second `REGDB_E_CLASSNOTREG` triggered a WIL fast-fail (`\PhoneSharedModelInitialization`, `shell\shellcore\sharedmodel\lib\tiledata`, `hr=0x80040154`) on `tid=120` at `PC=0x244449c` (`StartMenu.dll+0x9449c`, `LR=0x240778d`).
+- **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all zero-filled), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `Blend/DS/RS/Samp=4/1/1/1`.
+- **Unimplemented syscalls**: `0` NT unimpls, `0` win32k unimpls.
+- **`StartMenu.dll+0x8d8a0` (`EnumDisplayMonitors` callback)**: Disassembly shows the callback zeroes a `0x60`-byte stack buffer, calls an imported monitor-info function (`[0x1011645c](hMonitor, &buf)`), tests `[buf + 0x5c] & 0x4`, and if set writes `hMonitor` to `*lParam` (`str r4, [r5]`) and returns `FALSE` (`0`) to stop enumeration. It does expect at least 1 callback invocation (it ignores `lprcMonitor`, but requires `*lParam` to be populated).
+
+
 

@@ -2334,6 +2334,31 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         return STATUS_SUCCESS;
     });
 
+    RegisterSyscall("NtOpenSemaphore", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
+        const GuestAddr out_handle_ptr = ReadSyscallArg(ctx, 0);
+        const GuestAddr obj_attr_ptr = ReadSyscallArg(ctx, 2);
+        if (out_handle_ptr == 0) return STATUS_INVALID_PARAMETER;
+        const std::string raw_name = ReadObjectAttributesName(obj_attr_ptr);
+        const std::string name = ToLower(raw_name);
+        Logger::Instance().Log(LogTag::SYSCALL, "NtOpenSemaphore name=\"" + raw_name + "\"");
+        if (name.empty()) return STATUS_OBJECT_NAME_NOT_FOUND;
+        std::shared_ptr<KernelHandleObject> found;
+        {
+            std::lock_guard<std::mutex> lock(handles_mutex_);
+            for (const auto& [_, hobj] : handles_) {
+                if (hobj->kind == KernelHandleObject::Kind::Semaphore &&
+                    ToLower(hobj->path_or_key) == name) {
+                    found = hobj;
+                    break;
+                }
+            }
+        }
+        if (!found) return STATUS_OBJECT_NAME_NOT_FOUND;
+        const uint32_t h = AllocHandlePtr(found);
+        arena.WriteValue(out_handle_ptr, h);
+        return STATUS_SUCCESS;
+    });
+
     RegisterSyscall("NtReleaseSemaphore", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
         const uint32_t h = ReadSyscallArg(ctx, 0);
         const int32_t release_count = static_cast<int32_t>(ReadSyscallArg(ctx, 1));
