@@ -1539,12 +1539,6 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
             0xF1, 0x85, 0x6C, 0x4B, 0xD9, 0xA6, 0x3A, 0x43,
             0x97, 0x89, 0x89, 0xEA, 0x15, 0x36, 0x26, 0xED,
         };
-        // Phase 5C.25: {88D96A05-F192-11D4-A65F-0040963251E5} = CLSID_DOMDocument60 (msxml6.dll)
-        static constexpr uint8_t kClsidDomDocument60[16] = {
-            0x05, 0x6A, 0xD9, 0x88, 0x92, 0xF1, 0xD4, 0x11,
-            0xA6, 0x5F, 0x00, 0x40, 0x96, 0x32, 0x51, 0xE5,
-        };
-
         auto format_guid = [](const uint8_t g[16]) {
             uint32_t d1 = 0;
             uint16_t d2 = 0, d3 = 0;
@@ -1557,24 +1551,6 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
                           d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
             return std::string(buf);
         };
-
-        if (std::memcmp(clsid, kClsidDomDocument60, sizeof(clsid)) == 0 &&
-            (dw_cls_ctx & 0x1u) != 0) {
-            const GuestAddr orig_tramp =
-                kernel_->HlePatcher().GetOriginalTrampoline("combase.dll", "CoCreateInstance");
-            if (orig_tramp != 0) {
-                std::ostringstream oss;
-                oss << "[HLE-COM] CoCreateInstance(CLSID_DOMDocument60, ctx=0x" << std::hex
-                    << dw_cls_ctx << ", riid=0x" << riid_va
-                    << ", lr=" << kernel_->SymbolizeAddress(tc.Cpu().Lr())
-                    << ") -> fallthrough to real combase!CoCreateInstance (tramp=0x"
-                    << orig_tramp << ")";
-                Logger::Instance().Log(LogTag::THUNK, oss.str());
-                std::fprintf(stderr, "  %s\n", oss.str().c_str());
-                tc.Cpu().r[15] = orig_tramp & ~1u;
-                return;
-            }
-        }
 
         const char* fake_tag = nullptr;
         const char* clsid_name = nullptr;
@@ -1603,6 +1579,26 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
             std::fprintf(stderr, "  %s\n", oss.str().c_str());
             tc.SetReturnU32(S_OK);
             return;
+        }
+
+        // Phase 5C.26: Any other CLSID with CLSCTX_INPROC_SERVER falls through
+        // via orig_tramp to real combase.dll!CoCreateInstance.
+        if ((dw_cls_ctx & 0x1u) != 0) {
+            const GuestAddr orig_tramp =
+                kernel_->HlePatcher().GetOriginalTrampoline("combase.dll", "CoCreateInstance");
+            if (orig_tramp != 0) {
+                std::ostringstream oss;
+                oss << "[HLE-COM] CoCreateInstance(clsid=" << format_guid(clsid)
+                    << ", ctx=0x" << std::hex << dw_cls_ctx
+                    << ", riid=0x" << riid_va
+                    << ", lr=" << kernel_->SymbolizeAddress(tc.Cpu().Lr())
+                    << ") -> fallthrough to real combase!CoCreateInstance (tramp=0x"
+                    << orig_tramp << ")";
+                Logger::Instance().Log(LogTag::THUNK, oss.str());
+                std::fprintf(stderr, "  %s\n", oss.str().c_str());
+                tc.Cpu().r[15] = orig_tramp & ~1u;
+                return;
+            }
         }
 
         if (ppv_va != 0) {

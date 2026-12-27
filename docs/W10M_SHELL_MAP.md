@@ -929,3 +929,25 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
   - Zero new unimplemented syscalls (`unimpl_nt=0`, `win32k=9`).
   - Immediately after reading `DefaultLayouts.xml`, `StartMenu.dll+0xf78c8` called `CoCreateInstance({88D96A07-F192-11D4-A65F-0040963251E5}, ctx=0x1)` (`CLSID_XMLSchemaCache60`, also in `msxml6.dll`) on both the file and fallback XML paths, which hit the `REGDB_E_CLASSNOTREG` default and triggered the `NtRaiseException` (`0xC0000002`) loop on `tid=128` before signaling `0x630`.
   - Next step: allow `CLSID_XMLSchemaCache60` (or all non-overridden `CLSCTX_INPROC_SERVER` CLSIDs) to fall through via the `combase.dll!CoCreateInstance` trampoline so `msxml6.dll` completes schema validation and `DefaultLayouts.xml` parsing.
+
+
+---
+
+## 36. Phase 5C.26 — Generalized `CLSCTX_INPROC_SERVER` `CoCreateInstance` Trampoline Fallthrough
+
+### 1. Implementation
+- [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp):
+  - Generalized the `combase.dll!CoCreateInstance` HLE hook: kept the three HLE overrides (`CLSID_VEEventDispatcher`, `CLSID_TileDataModelSvc_4661`, `CLSID_TileDataModelSvc_4B6C`), and routed **any** other CLSID with `CLSCTX_INPROC_SERVER` (`(dw_cls_ctx & 0x1u) != 0`) through `orig_tramp` to real `combase.dll!CoCreateInstance` (logging the formatted CLSID). Non-overridden pure out-of-proc (`(dw_cls_ctx & 0x1u) == 0`) CLSIDs continue returning `REGDB_E_CLASSNOTREG` (`0x80040154`).
+
+### 2. Results (`test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=903`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0` (15s watchdog), `syscalls=9607` (+2,033), `unimpl_nt=0`, `win32k=9`, `modules=98`, `threads=6`.
+- **`tid=128` / `msxml6.dll` progress**:
+  - `CLSID_XMLSchemaCache60` (`{88D96A07-F192-11D4-A65F-0040963251E5}`, `ctx=0x1`, `StartMenu.dll+0xf78c8`) fell through via `orig_tramp=0x7fb10000` to real `combase.dll!CoCreateInstance` and succeeded without throwing.
+  - `tid=128` then instantiated two more `CLSID_DOMDocument60` objects (`StartMenu.dll+0xf7740`) and entered `msxml6.dll` XSD schema compilation/validation, executing 2,277 syscalls (`NtWaitForSingleObject(0x34C)` NLS locale cache polls returning `STATUS_TIMEOUT`, plus `NtAllocateVirtualMemory`/`NtFreeVirtualMemory`).
+  - `tid=128` did **not** finish validating `DefaultLayouts.xml` or signal `0x630` before the 15s watchdog timeout fired; `tid=104` remained blocked in `NtWaitForSingleObject(0x630)` and `tid=108` (`UIXRender`) stayed in its idle `NtQueryPerformanceCounter` + `IDXGISwapChain_slot16`/`slot17` + `ICoreUI_PopDispatchTask` loop.
+- **CoreUiHle**: `ICoreUI=3`, `Handlers=8`, `Msgs enqueued/dispatched=290/287`, `vtable[28]=1009`.
+- **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all `nonZero=no`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+- **Unimplemented syscalls / COM misses & next blocker**:
+  - Zero unimplemented NT syscalls (`unimpl_nt=0`) and zero `REGDB_E_CLASSNOTREG` / COM / WinRT misses.
+  - Next blocker: **15s watchdog timeout** during `msxml6.dll` XSD schema validation on `tid=128` (while `tid=108` busy-polls `IDXGISwapChain_slot16`/`slot17` + `ICoreUI_PopDispatchTask`).
