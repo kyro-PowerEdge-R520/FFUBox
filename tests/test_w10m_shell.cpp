@@ -228,10 +228,16 @@ ProbeResult RunShellBinaryProbe(const std::string& label,
     kernel.SetConsoleHandle(0);
     kernel.SetProcessCommandLine(guest_exe_path, guest_exe_path);
 
+    int watchdog_secs = 45;
+    if (const char* env_wd = std::getenv("FFUBOX_WATCHDOG_SECS")) {
+        const int parsed = std::atoi(env_wd);
+        if (parsed > 0) watchdog_secs = parsed;
+    }
+
     std::atomic<bool> done{false};
     std::atomic<bool> timed_out{false};
     std::thread watchdog([&]() {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(watchdog_secs);
         while (!done.load(std::memory_order_acquire)) {
             if (std::chrono::steady_clock::now() >= deadline) {
                 timed_out.store(true, std::memory_order_release);
@@ -245,7 +251,7 @@ ProbeResult RunShellBinaryProbe(const std::string& label,
         }
     });
 
-    const bool ok = kernel.ExecuteLdrInitializeThunk(ntdll_mod, exe_mod.base, exe_mod.entry_point, 100000000ULL);
+    const bool ok = kernel.ExecuteLdrInitializeThunk(ntdll_mod, exe_mod.base, exe_mod.entry_point, 2000000000ULL);
     if (use_coreui_hle) {
         coreui_hle.RequestStop();
     }

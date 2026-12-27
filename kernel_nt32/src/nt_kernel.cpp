@@ -2127,11 +2127,17 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
                     c.r[0] = argument;
                     c.SetPc(start_routine & ~1u);
                 }
-                gt->cpu->Run(50000000ULL);
+                gt->cpu->Run(2000000000ULL);
                 if (!gt->cpu->LastError().empty()) {
                     Logger::Instance().Log(LogTag::CPU_JIT,
                         "Worker thread tid=" + std::to_string(gt->tid) +
                         " fault: " + gt->cpu->LastError());
+                } else if (!terminated_.load(std::memory_order_acquire) &&
+                           !gt->exited.load(std::memory_order_acquire)) {
+                    Logger::Instance().Log(LogTag::CPU_JIT,
+                        "Worker thread tid=" + std::to_string(gt->tid) +
+                        " stopped (instruction budget or halt) at PC=" +
+                        SymbolizeAddress(gt->cpu->Context().Pc()));
                 }
             }
             gt->exited.store(true, std::memory_order_release);

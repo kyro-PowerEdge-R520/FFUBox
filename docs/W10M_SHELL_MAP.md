@@ -951,3 +951,32 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 - **Unimplemented syscalls / COM misses & next blocker**:
   - Zero unimplemented NT syscalls (`unimpl_nt=0`) and zero `REGDB_E_CLASSNOTREG` / COM / WinRT misses.
   - Next blocker: **15s watchdog timeout** during `msxml6.dll` XSD schema validation on `tid=128` (while `tid=108` busy-polls `IDXGISwapChain_slot16`/`slot17` + `ICoreUI_PopDispatchTask`).
+
+
+---
+
+## 37. Phase 5C.27 — Worker Instruction Budget Cap & 45s Watchdog (`msxml6.dll` XSD Completion)
+
+### 1. Root Cause Analysis
+- **Handle `0x34C`**: Created by `tid=104` via `NtCreateEvent`, cleared with `NtClearEvent(0x34C)`, and bound to `NtNotifyChangeKey(0x348, 0x34C)` (`STATUS_PENDING`) for `\REGISTRY\MACHINE\OVERLAY\Control Panel\International` (the `kernelbase.dll` NLS locale cache-invalidation event). `msxml6.dll` string comparisons poll `NtWaitForSingleObject(0x34C)` with `Timeout=0`, which `ComputeWaitDeadline` / `WaitForHandles` returns as `STATUS_TIMEOUT` immediately with **zero host sleep**.
+- **No scheduler starvation**: Each guest thread runs on its own host `std::thread`; `tid=108` (`UIXRender`) sleeps 16 ms per `ICoreUI_PopDispatchTask` tick and does not starve `tid=128`.
+- **Actual root cause**: `NtCreateThreadEx` in [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp) capped every worker thread at `gt->cpu->Run(50000000ULL)` (50M instructions). During `msxml6.dll` XSD schema compilation (~3–4s into the run), `tid=128` exhausted 50M instructions; `cpu->Run()` returned `true` with an empty `LastError()`, so `tid=128` **silently exited** (`gt->exited = true`) without signaling `0x630`, leaving `tid=104` blocked forever and `tid=108` idling until the 15s watchdog fired.
+
+### 2. Implementation
+- [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp):
+  - Raised the `NtCreateThreadEx` worker thread instruction budget from `50000000ULL` (50M) to `2000000000ULL` (2B) and added a `CPU_JIT` diagnostic log if a worker thread ever exits `Run()` without a fault, `NtTerminateThread`, or process termination.
+- [test_w10m_shell.cpp](file:///Users/kyro/Downloads/FFUBox/tests/test_w10m_shell.cpp):
+  - Raised the default watchdog timeout from 15s to 45s with `FFUBOX_WATCHDOG_SECS` override support, and raised the main-thread `ExecuteLdrInitializeThunk` instruction budget from `100000000ULL` to `2000000000ULL`.
+
+### 3. Results (`test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=903`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0` (45s watchdog), `syscalls=17612` (+8,005), `unimpl_nt=1`, `win32k=9`, `modules=98`, `threads=6`.
+- **`tid=128` / `msxml6.dll` progress**:
+  - `tid=128` **completed** `msxml6.dll` XSD schema compilation and `DefaultLayouts.xml` validation/parsing, then populated tile layout data through `TileDataModelSvc_4661::vtable[8]` (creating `TileDataModelObj` instances), `TileDataModelSvc_4B6C::vtable[10]`, and `TileDataModelObj::vtable[10]` (creating `TileDataModelSubObj`).
+  - `tid=128` did **not** reach `NtSetEvent(0x630)`: immediately after `TileDataModelSvc_4661::vtable[5](this=0x7fb2b800, ..., lr=VEEventDispatcher.dll+0x16f72)` returned `S_OK` without populating an output pointer, `tid=128` hit the same null-dereference fault as `tid=124`: `Memory fault (read32) at VA=0x0 PC=0x1af5e88 (SHCORE.dll+0x15e88) LR=0x2326f97 (VEEventDispatcher.dll+0x16f97) R0=0x0 R1=0x377f6b8 R2=0x4`.
+  - Because `tid=128` faulted before signaling `0x630`, `tid=104` remained blocked in `NtWaitForSingleObject(0x630)` and did not commit a visual tree to `tid=108` (`UIXRender`).
+- **CoreUiHle**: `ICoreUI=3`, `Handlers=8`, `Msgs enqueued/dispatched=290/287`, `vtable[28]=2581`.
+- **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all `nonZero=no`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+- **New unimplemented syscall & next blocker**:
+  - 1 new unimplemented NT syscall: `NtUpdateWnfStateData` (`SSN=0x01B4`, called by `tid=128` via `ntdll.dll+0x56978`, `R0=0x0377F720`, `R1..R3=0`). Zero new COM/WinRT misses.
+  - Next blocker: implement `NtUpdateWnfStateData` (stub `STATUS_SUCCESS`) and fix `TileDataModelSvc_4661::vtable[5]` (called from `VEEventDispatcher.dll+0x16f72`) so `tid=128` (and `tid=124`) does not pass `NULL` to `SHCORE.dll+0x15e88` and can finish layout init and signal `0x630`.
