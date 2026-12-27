@@ -980,3 +980,36 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 - **New unimplemented syscall & next blocker**:
   - 1 new unimplemented NT syscall: `NtUpdateWnfStateData` (`SSN=0x01B4`, called by `tid=128` via `ntdll.dll+0x56978`, `R0=0x0377F720`, `R1..R3=0`). Zero new COM/WinRT misses.
   - Next blocker: implement `NtUpdateWnfStateData` (stub `STATUS_SUCCESS`) and fix `TileDataModelSvc_4661::vtable[5]` (called from `VEEventDispatcher.dll+0x16f72`) so `tid=128` (and `tid=124`) does not pass `NULL` to `SHCORE.dll+0x15e88` and can finish layout init and signal `0x630`.
+
+
+---
+
+## 38. Phase 5C.28 — `NtUpdateWnfStateData` & `TileDataModelSvc_4661::vtable[5]` (`TileDataModelStream`)
+
+### 1. Disassembly & ABI Analysis
+- **`VEEventDispatcher.dll!VE_GetAllTilesInViewFastMarshal` (`+0x16f5c..+0x16f98`)**:
+  - Invokes `TileDataModelSvc_4661::vtable[5]` (`+0x14`) with the same ARM32 ABI signature as `vtable[8]`:
+    `HRESULT vtable[5](this [r0], GUID by_value [r1, r2, r3, sp+0], IStream** ppStream [sp+4])`.
+  - Immediately passes `*ppStream` to `SHCORE.dll!IStream_Read(pStream, &tileCount, 4)` (`SHCORE.dll+0x15e89`), which calls `ISequentialStream::Read` (`vtable[3]`, `Read(this [r0], void* pv [r1], ULONG cb [r2], ULONG* pcbRead [r3])`) and verifies `SUCCEEDED(hr)` and `*pcbRead == cb`.
+  - When `tileCount == 0`, `VE_GetAllTilesInViewFastMarshal` (`+0x16ffc: cmp r2, r3; bge.w #0x17174`) exits the tile-deserialization loop cleanly and releases `pStream` (`vtable[2]` at `VEEventDispatcher.dll+0x17298`).
+
+### 2. Implementation
+- [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp):
+  - Registered `NtUpdateWnfStateData` (`SSN=0x01B4`) returning `STATUS_SUCCESS`, matching the other WNF syscall stubs.
+- [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp):
+  - Implemented `TileDataModelSvc_4661::vtable[5]` to allocate a 16-slot fake `TileDataModelStream` COM object and write it to `*ppStream` (`tc.ReadArgU32(5)`), returning `S_OK`.
+  - Added `"TileDataModelStream"` to the `QueryInterface` (`vtable[0]`) allowlist and implemented `TileDataModelStream::vtable[3]` (`ISequentialStream::Read`) to zero-fill `pv` (bounded to 64 KiB) and write `*pcbRead = cb`, returning `S_OK`.
+
+### 3. Results (`FFUBOX_WATCHDOG_SECS=20 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=903`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0` (`Watchdog timeout: no`), `syscalls=3004`, `unimpl_nt=0`, `win32k=9`, `modules=92`, `threads=7`.
+- **Null-deref fixed & `tid=104` wakeup**:
+  - `tid=124` called `TileDataModelSvc_4661::vtable[5]` twice (`0x7fb2fc00`, `0x7fb30c00`), read 4 zero bytes via `TileDataModelStream::vtable[3]` (`SHCORE.dll+0x15eb8`), and released the stream cleanly (`VEEventDispatcher.dll+0x17298`) with **zero** `SHCORE.dll+0x15e88` null-deref faults, then spawned a 7th thread (`tid=132`).
+  - `tid=120` signaled `NtSetEvent(0x554)` and `NtSetEvent(0x504)` (the startup sync event `tid=104` was waiting on in this run; `tid=128` did not reach `msxml6.dll` or `0x630` before hitting the new blocker below).
+  - **`tid=104` woke up** from `NtWaitForSingleObject(0x504)`, closed `0x504`, subscribed to 3 WNF states (`NtSubscribeWnfStateChange`), created overlay registry key `Software\Microsoft\Shell\Start`, wrote `TileColumnSize` (`REG_DWORD`, 4 bytes), and entered `RtlAcquireSRWLockExclusive` on the contended SRWLock at `0x0246812C` — before draining its CoreUI loop or committing a visual tree to `tid=108` (`UIXRender`).
+- **CoreUiHle**: `ICoreUI=3`, `Handlers=8`, `Msgs enqueued/dispatched=230/230`, `vtable[28]=272`.
+- **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all `nonZero=no`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+- **New misses & next blocker**:
+  - `unimpl_nt=0` (0 unimplemented NT syscalls).
+  - 1 new out-of-proc COM miss: `CoCreateInstance(clsid={228826AF-02E1-4226-A9E0-99A855E455A6}, ctx=0x404, lr=StartMenu.dll+0x825cc) -> REGDB_E_CLASSNOTREG`.
+  - **Next blocker**: Both `tid=128` and `tid=104` faulted with `Dynarmic ExceptionRaised(0)` (`UndefinedInstruction`) at `ntdll.dll+0x49138` (`LR=ntdll.dll+0x352ca`, `RtlAcquireSRWLockExclusive` → `RtlBackoff`) executing `udf #0xfa` (`0xdefa`), the Windows-on-ARM32 kernel-emulated `ReadCycleCounter64` (`__rdpmccntr64`) instruction used to seed multi-processor SRWLock spin backoff when `PEB.NumberOfProcessors > 1`. Emulating `UDF #0xFA` in the Dynarmic `ExceptionRaised` handler (returning a monotonic 64-bit cycle counter in `R0:R1` and advancing `PC += 2`) will unblock both `tid=104` and `tid=128`.

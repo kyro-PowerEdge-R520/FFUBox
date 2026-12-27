@@ -1129,6 +1129,10 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
         return STATUS_SUCCESS;
     });
 
+    RegisterSyscall("NtUpdateWnfStateData", [](CpuContext&, GuestArena&) -> NtStatus {
+        return STATUS_SUCCESS;
+    });
+
     RegisterSyscall("NtWaitForAlertByThreadId", [this](CpuContext& ctx, GuestArena& arena) -> NtStatus {
         const GuestAddr timeout_ptr = ReadSyscallArg(ctx, 1);
         bool infinite = false;

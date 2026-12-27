@@ -383,6 +383,7 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             std::strcmp(tag, "TileDataModelSvc_4B6C") == 0 ||
             std::strcmp(tag, "TileDataModelObj") == 0 ||
             std::strcmp(tag, "TileDataModelSubObj") == 0 ||
+            std::strcmp(tag, "TileDataModelStream") == 0 ||
             std::strcmp(tag, "IAgileReference") == 0) {
             if (a2 != 0) tc.Arena().WriteValue(a2, this_va);
             tc.SetReturnU32(S_OK);
@@ -1307,6 +1308,42 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
                     std::fprintf(stderr, "  %s\n", oss.str().c_str());
                 }
             }
+        }
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "TileDataModelSvc_4661") == 0 && slot == 5) {
+        // TileDataModelSvc_4661::vtable[5](this, GUID by_value [r1,r2,r3,sp+0], IStream** ppStream [sp+4])
+        // Called from VEEventDispatcher.dll!VE_GetAllTilesInViewFastMarshal (+0x16f70),
+        // followed by SHCORE.dll!IStream_Read(pStream, &tileCount, 4).
+        const GuestAddr out_ptr = tc.ReadArgU32(5);
+        const GuestAddr fake = MakeFakeComObject("TileDataModelStream", 16);
+        if (out_ptr != 0) {
+            tc.Arena().WriteValue(out_ptr, fake);
+        }
+        std::ostringstream oss;
+        oss << "[HLE-COM]   -> TileDataModelSvc_4661::vtable[5] created fake TileDataModelStream=0x"
+            << std::hex << fake << " -> *0x" << out_ptr << " (S_OK)";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "TileDataModelStream") == 0 && slot == 3) {
+        // ISequentialStream::Read(this [r0], void* pv [r1], ULONG cb [r2], ULONG* pcbRead [r3])
+        // Zero-fill pv (e.g. tileCount = 0) and report all cb bytes read so SHCORE!IStream_Read succeeds.
+        const GuestAddr pv = a1;
+        const uint32_t cb = a2;
+        const GuestAddr pcb_read = a3;
+        if (pv != 0 && cb > 0) {
+            const uint32_t to_zero = (cb > 65536u) ? 65536u : cb;
+            std::vector<uint8_t> zeros(to_zero, 0);
+            tc.Arena().Write(pv, zeros.data(), to_zero);
+        }
+        if (pcb_read != 0) {
+            tc.Arena().WriteValue(pcb_read, cb);
         }
         tc.SetReturnU32(S_OK);
         return;
