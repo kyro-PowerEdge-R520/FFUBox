@@ -18,6 +18,7 @@ constexpr uint32_t  kFakeComPoolSize   = 0x000A0000u; // 640 KB total (0x7FB2000
 constexpr GuestAddr kDispatchLoopVa    = kFakeComPoolBase + 0x200u;
 constexpr GuestAddr kAgileResolveVa    = kFakeComPoolBase + 0x240u;
 constexpr GuestAddr kAgileAddRefVa     = kFakeComPoolBase + 0x280u;
+constexpr GuestAddr kTailCallTrampVa   = kFakeComPoolBase + 0x2C0u;
 constexpr uint32_t  kComObjPoolEndOff  = 0x00040000u; // 0x7FB21000..0x7FB5FFFF
 constexpr GuestAddr kMsgBufPoolBase    = kFakeComPoolBase + kComObjPoolEndOff;
 constexpr uint32_t  kMsgBufPoolSize    = kFakeComPoolSize - kComObjPoolEndOff; // 384 KB ring (0x7FB60000..0x7FBBFFFF)
@@ -137,6 +138,16 @@ void CoreUiHle::EnqueueTask(const QueuedTask& task) {
     {
         std::lock_guard<std::mutex> qlock(q->mutex);
         q->tasks.push_back(task);
+        q->cv.notify_one();
+    }
+    messages_enqueued_.fetch_add(1, std::memory_order_release);
+}
+
+void CoreUiHle::EnqueueTaskFront(const QueuedTask& task) {
+    auto q = GetOrCreateQueue(task.target_coreui);
+    {
+        std::lock_guard<std::mutex> qlock(q->mutex);
+        q->tasks.push_front(task);
         q->cv.notify_one();
     }
     messages_enqueued_.fetch_add(1, std::memory_order_release);
@@ -299,7 +310,7 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
 
         if (have_task) {
             const uint64_t disp = messages_dispatched_.fetch_add(1, std::memory_order_release) + 1;
-            if (disp <= 120 || (disp % 10000) == 0) {
+            if (disp <= 120 || task.target_handler_id == 0 || (disp % 10000) == 0) {
                 std::ostringstream oss;
                 oss << "[HLE-DISPATCH] Run #" << std::dec << disp
                     << " coreui=0x" << std::hex << coreui_va
@@ -944,66 +955,82 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         }
         if (slot == 6) {
             // CoreUIPageClient::vtable[6](this) (UIXMobile.dll+0x15156): NavigatingToReady after cb_fn4.
-            // Now enqueue cb_fn3 (OnNavigatedTo) behind any UIX tasks posted during cb_fn4.
-            GuestAddr owner_coreui = 0;
+            // Tail-call cb_fn3 (OnNavigatedTo) synchronously so it posts 0x10016291 directly into
+            // UIX's internal dispatcher (0x10020664) during the active UIX pump.
             GuestAddr listener = 0;
             GuestAddr cb_fn3 = 0;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 auto it = page_clients_.find(this_va);
                 if (it != page_clients_.end() && it->second.cb_fn3 != 0) {
-                    owner_coreui = it->second.owner_coreui;
                     listener = it->second.listener;
                     cb_fn3 = it->second.cb_fn3;
                     it->second.cb_fn3 = 0;
                 }
             }
-            if (owner_coreui != 0 && listener != 0 && cb_fn3 != 0) {
-                QueuedTask t;
-                t.target_coreui = owner_coreui;
-                t.target_handler_id = 0;
-                t.callback_fn = cb_fn3 & ~1u;
-                t.callback_ctx = listener;
-                t.buf_va = 0;
-                t.msg_size = 0;
-                EnqueueTask(t);
+            if (listener != 0 && cb_fn3 != 0) {
+                // cb_fn3 (UIXMobile.dll+0x162c4) defers 0x10016291 -> 0x10015770 (OnNavigatedTo)
+                // to the back of UIX's queue. Tail-call OnNavigatedTo(Page* = listener - 0x20, 0, 0, 0)
+                // directly so Page->Visible=1, Frame->vtable[22]/[29]/[30](0), and NavigatedTo fire
+                // immediately on NavigatingToReady.
+                const GuestAddr on_naved_to = (cb_fn3 & ~1u) - 0xB54u; // UIXMobile.dll+0x15770
+                const GuestAddr page_ptr = listener - 0x20u;
                 std::ostringstream oss;
-                oss << "[HLE-COM]   -> CoreUIPageClient::vtable[6] enqueued cb_fn3="
-                    << kernel_->SymbolizeAddress(cb_fn3) << " (S_OK)";
+                oss << "[HLE-COM]   -> CoreUIPageClient::vtable[6] tail-calling OnNavigatedTo="
+                    << kernel_->SymbolizeAddress(on_naved_to) << " page=0x" << std::hex << page_ptr;
                 Logger::Instance().Log(LogTag::THUNK, oss.str());
+                const GuestAddr orig_lr = tc.Cpu().Lr();
+                const GuestAddr sp = tc.Cpu().Sp() - 8u;
+                tc.Arena().WriteValue(sp + 0u, orig_lr);
+                tc.Arena().WriteValue(sp + 4u, on_naved_to | 1u);
+                tc.Cpu().SetSp(sp);
+                tc.Cpu().r[0] = page_ptr;
+                tc.Cpu().r[1] = 0;
+                tc.Cpu().r[2] = 0;
+                tc.Cpu().r[3] = 0;
+                tc.Cpu().SetLr(kTailCallTrampVa | 1u);
+                return;
             }
             tc.SetReturnU32(S_OK);
             return;
         }
         if (slot == 7) {
             // CoreUIPageClient::vtable[7](this) (UIXMobile.dll+0x151fe): PageLoadedReady after cb_fn5.
-            // Now enqueue cb_fn4 (OnNavigatingTo) behind any UIX init tasks posted during cb_fn5.
-            GuestAddr owner_coreui = 0;
+            // Tail-call cb_fn4 (OnNavigatingTo) synchronously so it posts 0x10016245 directly into
+            // UIX's internal dispatcher (0x10020664) before StartPage/Panorama layout completes.
             GuestAddr listener = 0;
             GuestAddr cb_fn4 = 0;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 auto it = page_clients_.find(this_va);
                 if (it != page_clients_.end() && it->second.cb_fn4 != 0) {
-                    owner_coreui = it->second.owner_coreui;
                     listener = it->second.listener;
                     cb_fn4 = it->second.cb_fn4;
                     it->second.cb_fn4 = 0;
                 }
             }
-            if (owner_coreui != 0 && listener != 0 && cb_fn4 != 0) {
-                QueuedTask t;
-                t.target_coreui = owner_coreui;
-                t.target_handler_id = 0;
-                t.callback_fn = cb_fn4 & ~1u;
-                t.callback_ctx = listener;
-                t.buf_va = 0;
-                t.msg_size = 0;
-                EnqueueTask(t);
+            if (listener != 0 && cb_fn4 != 0) {
+                // cb_fn4 (UIXMobile.dll+0x16268) merely posts 0x10016245 -> 0x1001552c (OnNavigatingTo)
+                // to the back of UIX's internal dispatcher queue (after StartPage/Panorama layout).
+                // Tail-call OnNavigatingTo(Page* = listener - 0x20, 0, 0, 0) directly so Frame->vtable[25]/[30](1)
+                // and Page navigation state update immediately on PageLoadedReady.
+                const GuestAddr on_nav_to = (cb_fn4 & ~1u) - 0xD3Cu; // UIXMobile.dll+0x1552c
+                const GuestAddr page_ptr = listener - 0x20u;
                 std::ostringstream oss;
-                oss << "[HLE-COM]   -> CoreUIPageClient::vtable[7] enqueued cb_fn4="
-                    << kernel_->SymbolizeAddress(cb_fn4) << " (S_OK)";
+                oss << "[HLE-COM]   -> CoreUIPageClient::vtable[7] tail-calling OnNavigatingTo="
+                    << kernel_->SymbolizeAddress(on_nav_to) << " page=0x" << std::hex << page_ptr;
                 Logger::Instance().Log(LogTag::THUNK, oss.str());
+                const GuestAddr orig_lr = tc.Cpu().Lr();
+                const GuestAddr sp = tc.Cpu().Sp() - 8u;
+                tc.Arena().WriteValue(sp + 0u, orig_lr);
+                tc.Arena().WriteValue(sp + 4u, on_nav_to | 1u);
+                tc.Cpu().SetSp(sp);
+                tc.Cpu().r[0] = page_ptr;
+                tc.Cpu().r[1] = 0;
+                tc.Cpu().r[2] = 0;
+                tc.Cpu().r[3] = 0;
+                tc.Cpu().SetLr(kTailCallTrampVa | 1u);
+                return;
             }
             tc.SetReturnU32(S_OK);
             return;
@@ -1193,6 +1220,15 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         // CoreUISessionClient::vtable[28](this, &out_args_str) (UIXMobile.dll+0x18410)
         // Optional LPCWSTR launch args/entry string; NULL is safely handled by 0x10014e10.
         if (a1 != 0) tc.Arena().WriteValue(a1, uint32_t{0});
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "CoreUISessionClient") == 0 && slot == 38) {
+        // CoreUISessionClient::vtable[38](this, bool* out_pause_on_lock) (UIXMobile.dll+0x17186)
+        // Session property 0x15b (PauseOnLock); initialize *out_pause_on_lock = 0 instead of
+        // leaving stack garbage in [sp] (which UIXMobile.dll+0x1718a reads via ldrb).
+        if (a1 != 0) tc.Arena().WriteValue(a1, uint8_t{0});
         tc.SetReturnU32(S_OK);
         return;
     }
@@ -1688,6 +1724,14 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
             0xBF00u, // nop
         };
         arena.WriteDirect(kAgileAddRefVa, addref_hw, sizeof(addref_hw));
+
+        // kTailCallTrampVa: [sp+0]=orig_lr, [sp+4]=target_fn|1; restores LR and jumps to target_fn.
+        const uint16_t tailcall_hw[4] = {
+            0xF85Du, 0xEB04u, // ldr.w lr, [sp], #4
+            0xBD00u,          // pop   {pc}
+            0xBF00u,          // nop
+        };
+        arena.WriteDirect(kTailCallTrampVa, tailcall_hw, sizeof(tailcall_hw));
     }
 
     if (auto* cpu = kernel.Cpu()) {

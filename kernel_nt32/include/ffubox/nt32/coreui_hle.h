@@ -121,6 +121,7 @@ private:
     void CommitAllPendingForTarget(GuestAddr target_coreui);
     void CommitPendingMsgLocked(PendingMsg& pm);
     void EnqueueTask(const QueuedTask& task);
+    void EnqueueTaskFront(const QueuedTask& task);
     std::shared_ptr<CoreUiQueue> GetOrCreateQueue(GuestAddr coreui_va);
 
     void HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallContext& tc);

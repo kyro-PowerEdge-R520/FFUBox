@@ -1071,3 +1071,35 @@ Extracted all `DXGI` and `D3D11` COM/export HLE out of [coreui_hle.cpp](file:///
 ### 3. Next Blocker
 - `UIXn.dll` raises fatal Splash Markup Error `0xE0554958` at `res://StartMenu!StartPage.uix (1380, 61)` (`Null-reference while attempting a 'Property Set' of 'CustomAnimationPlaying' on a null instance`) from `UIXMobile!Panorama.uix (2324,105) -> (363,16)`.
 - `CustomAnimationPlaying` is a property on `UIXMobile!PageAnimationContext` (`RealPageAnimationContext` / `FakePageAnimationContext` in `UIXMobile!Page.uix`). Next sprint should inspect why `StartPage.uix`'s `PageAnimationContext` binding is null (including `CoreUISessionClient::vtable[38]` at `UIXMobile.dll+0x17186` returning an uninitialized `bool*` and `Page.uix` -> `StartPage.uix` property binding) to clear `0xE0554958` and reach first `UIXRender` `CreateRenderTargetView` / `ClearRTV` / `Draw*` / `Present`.
+
+
+---
+
+## 41. Phase 5C.31 — `CoreUISessionClient::vtable[38]` (`PauseOnLock`) & Synchronous `CoreUIPageClient` Lifecycle Handshake
+
+### 1. Root-Cause Investigation & Fixes (5 Fix-Build-Run Iterations)
+- **Iteration 1 — `CoreUISessionClient::vtable[38]` (`PauseOnLock`, `UIXMobile.dll+0x17186`) & Lifecycle Task Tracing** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Disassembled `UIXMobile.dll` Session property table (`0x100060ec` / `0x100065d0`, 30 properties `0x144..0x161`) and identified property `0x15b` (`PauseOnLock`) backed by `CoreUISessionClient::vtable[38]` (getter at `UIXMobile.dll+0x17170`) and `vtable[39]` (setter at `UIXMobile.dll+0x1712c`).
+  - Implemented `CoreUISessionClient::vtable[38]` to write `*out_pause_on_lock = 0` instead of returning uninitialized stack bytes (`[sp]`), allowing `UIXMobile.dll+0x1714e` to proceed to `CoreUISessionClient::vtable[39](1)`.
+  - Added `handler == 0` dispatch logging in `HandlePopDispatchTask`, proving `cb_fn4` (`UIXMobile.dll+0x16268`) had never been popped before `0xE0554958` because `tid=104` remained inside a single `UIXn.dll+0x5b988` timer pump (`Run #278`) from `PageLoadedReady` through the Splash Markup Error.
+- **Iteration 2 — `EnqueueTaskFront` Verification** ([coreui_hle.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/coreui_hle.h), [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Added `CoreUiHle::EnqueueTaskFront` and used it in `CoreUIPageClient::vtable[7]` / `vtable[6]`, confirming `tid=104` never returns to `ICoreUI::vtable[28]` between `CoreUIPageClient::vtable[7]` (`PageLoadedReady`) and the `StartPage.uix (1380, 61)` markup error.
+- **Iteration 3 — `kTailCallTrampVa` Synchronous Callback Trampoline** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Emitted a 6-byte Thumb-2 tail-call trampoline at `kTailCallTrampVa` (`0x7fb202c0`: `ldr.w lr, [sp], #4; pop {pc}`) and tail-called `cb_fn4` (`UIXMobile.dll+0x16268`) from `CoreUIPageClient::vtable[7]` (`UIXMobile.dll+0x151fe`).
+  - Verified `cb_fn4` ran cleanly, but because `cb_fn4` only posts `0x10016245` (`OnNavigatingTo`) onto UIX's internal dispatcher (`0x10020664`), `OnNavigatingTo` was still queued behind `StartPage.uix` / `Panorama.uix`.
+- **Iteration 4 — Direct `OnNavigatingTo` (`UIXMobile.dll+0x1552c`) Execution on `PageLoadedReady`** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Tail-called `OnNavigatingTo(Page* = listener - 0x20, 0, 0, 0)` (`UIXMobile.dll+0x1552c`) directly from `CoreUIPageClient::vtable[7]`.
+  - **Milestone**: `OnNavigatingTo` completed cleanly and triggered `CoreUIPageClient::vtable[6]` (`NavigatingToReady`, `UIXMobile.dll+0x15156`) for the first time.
+- **Iteration 5 — Direct `OnNavigatedTo` (`UIXMobile.dll+0x15770`) Execution on `NavigatingToReady`** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Disassembled `UIXMobile.dll+0x15770..0x15920` (`OnNavigatedTo`: `Page->SetVisible(1)`, `Frame->vtable[22]/[29]/[30](0)`, `NavigatedTo` notification, and `g_pUIXApp->vtable[18]`).
+  - Tail-called `OnNavigatedTo(Page* = listener - 0x20, 0, 0, 0)` directly from `CoreUIPageClient::vtable[6]`, completing the entire `CoreUIPageClient` lifecycle handshake (`OnPageLoaded -> PageLoadedReady -> OnNavigatingTo -> NavigatingToReady -> OnNavigatedTo`) cleanly before `StartPage.uix` layout finishes.
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=988`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0xe0554958` (`Watchdog timeout: no`), `syscalls=7471`, `unimpl_nt=0`, `win32k=9`, `modules=100`, `threads=12`.
+- **CoreUiHle**: `ICoreUI=3`, `Handlers=8`, `Msgs enqueued/dispatched=303/296`, `vtable[28]=383`.
+- **D3D11Hle**: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all `nonZero=no`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+
+### 3. Next Blocker
+- With all 19 `UIXMobile.dll` COM calls handled and the full `CoreUIPageClient` lifecycle (`OnPageLoaded -> OnNavigatingTo -> OnNavigatedTo`) completing cleanly, `res://StartMenu!StartPage.uix (1380, 61)` (`EvaluateIsPanoramaMoving` setting `PageAnimationContext.CustomAnimationPlaying = IsPanoramaMoving`, called from `UIXMobile!Panorama.uix (2324, 105) -> (363, 16)`) still encounters a null `PageAnimationContext`.
+- UIB inspection of `StartMenu.dll` (`StartPage.uix` / `Main.uix`) and `UIXMobile.dll` (`Page.uix` / `PopupControl.uix`) confirmed `PageAnimationContext` is pure UIX markup (not native C++), and `StartPage.uix` has `EmptyQuickLaunch` + `ConnectToPageAnimationContext` while `TileDataModelStream::vtable[3]` currently returns `0` tiles (`tileCount = 0`). Next sprint should inspect `StartMenu!Main.uix#DefaultPage` -> `StartPage.uix` UIB bindings (and whether `EmptyQuickLaunch == true` triggers `Panorama` pane switching before `ConnectToPageAnimationContext` runs, or whether synthesizing a minimal tile in `TileDataModelStream` avoids premature `Panorama` animation) to clear `0xE0554958` and let `UIXRender` reach first `CreateRenderTargetView` / `ClearRTV` / `Draw*` / `Present`.
