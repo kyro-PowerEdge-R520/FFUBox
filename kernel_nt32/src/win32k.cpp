@@ -150,11 +150,15 @@ bool Win32kSubsystem::DispatchSyscall(uint32_t ssn,
             out_name = "NtGdiGetCurrentDpiInfo";
             const GuestAddr out_ptr = ReadArg(ctx, arena, 1);
             if (out_ptr != 0) {
-                uint8_t dpi_info[32]{};
-                // Safe 96 DPI defaults in common DWORD slots
-                const uint32_t dpi = 96u;
-                std::memcpy(dpi_info + 0, &dpi, sizeof(dpi));
-                std::memcpy(dpi_info + 4, &dpi, sizeof(dpi));
+                // Populate both DPI (96) and DEVICE_SCALE_FACTOR (100 = 1.0x) slots so
+                // SHCore!GetScaleFactorForMonitor never returns 0 (which causes UIXn.dll
+                // pixel-snapping vdiv by 0.0f -> NaN/Inf across all Visual bounds).
+                const uint32_t dpi_info[8] = {
+                    96u,  96u,   // +0x00, +0x04: raw/logical DPI
+                    100u, 100u,  // +0x08, +0x0C: scale factor (%)
+                    100u, 100u,  // +0x10, +0x14: min/max/recommended scale (%)
+                    100u, 100u,  // +0x18, +0x1C: current scale (%)
+                };
                 arena.Write(out_ptr, dpi_info, sizeof(dpi_info));
             }
             out_status = STATUS_SUCCESS;

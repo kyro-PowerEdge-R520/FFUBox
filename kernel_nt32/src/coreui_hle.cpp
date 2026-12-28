@@ -2148,6 +2148,13 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         return;
     }
 
+    if (std::strcmp(tag, "TileDataModelObj") == 0 && slot == 15) {
+        // StartMenu.dll+0x5fd18: vtable[15](this, propId [r1], IOut** ppOut [r2])
+        if (a2 != 0) tc.Arena().WriteValue(a2, static_cast<uint32_t>(0));
+        tc.SetReturnU32(0x80004001u); // E_NOTIMPL
+        return;
+    }
+
     if (std::strcmp(tag, "TileDataModelObj") == 0 && slot == 10) {
         // TileDataModelObj::vtable[10](this, IOut** ppOut [r1])
         const GuestAddr out_ptr = a1;

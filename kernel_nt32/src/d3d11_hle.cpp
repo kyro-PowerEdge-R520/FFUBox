@@ -424,14 +424,25 @@ void D3D11Hle::RasterizeDrawLocked(bool indexed, uint32_t count, uint32_t start,
     if (pipeline_.vs_cbs[0] != 0) {
         auto cbit = buffers_.find(pipeline_.vs_cbs[0]);
         if (cbit != buffers_.end() && cbit->second.data.size() >= 64) {
-            std::memcpy(mat, cbit->second.data.data(), 64);
-            bool all_finite = true;
-            bool any_nonzero = false;
-            for (float v : mat) {
-                if (!std::isfinite(v)) { all_finite = false; break; }
-                if (v != 0.0f) any_nonzero = true;
-            }
-            has_mat = all_finite && any_nonzero;
+            // UIXRender VS CB0 packs g_matWorldView (bytes 0..63) + g_matAccumulated (bytes 64..127).
+            // Prefer g_matAccumulated when present and finite (full world*view*proj), else bytes 0..63.
+            auto try_load_mat = [&](size_t byte_off) -> bool {
+                if (cbit->second.data.size() < byte_off + 64) return false;
+                float tmp[16]{};
+                std::memcpy(tmp, cbit->second.data.data() + byte_off, 64);
+                bool all_finite = true;
+                bool any_nonzero = false;
+                for (float v : tmp) {
+                    if (!std::isfinite(v)) { all_finite = false; break; }
+                    if (v != 0.0f) any_nonzero = true;
+                }
+                if (all_finite && any_nonzero) {
+                    std::memcpy(mat, tmp, 64);
+                    return true;
+                }
+                return false;
+            };
+            has_mat = try_load_mat(64) || try_load_mat(0);
         }
     }
 
@@ -543,12 +554,7 @@ void D3D11Hle::RasterizeDrawLocked(bool indexed, uint32_t count, uint32_t start,
 
         float sx = px, sy = py;
         if (pos_nonfinite) {
-            // UIXn.dll currently emits NaN Visual+0x54..64 bounds for 4-vertex quads
-            // (IB: 0,1,3, 0,3,2 -> 0=TL, 1=TR, 2=BL, 3=BR). Project to viewport quad.
             nan_pos_fallback = true;
-            const uint32_t corner = vi & 3u;
-            sx = (corner & 1u) ? (vp_x + vp_w) : vp_x;
-            sy = (corner & 2u) ? (vp_y + vp_h) : vp_y;
         } else if (has_mat) {
             const float cx = px * mat[0] + py * mat[4] + pz * mat[8]  + pw * mat[12];
             const float cy = px * mat[1] + py * mat[5] + pz * mat[9]  + pw * mat[13];
@@ -556,12 +562,12 @@ void D3D11Hle::RasterizeDrawLocked(bool indexed, uint32_t count, uint32_t start,
             const float cx2 = mat[0] * px + mat[1] * py + mat[2] * pz + mat[3] * pw;
             const float cy2 = mat[4] * px + mat[5] * py + mat[6] * pz + mat[7] * pw;
             const float cw2 = mat[12] * px + mat[13] * py + mat[14] * pz + mat[15] * pw;
-            if (std::fabs(cw) > 1e-5f && std::fabs(cx / cw) <= 2.5f && std::fabs(cy / cw) <= 2.5f) {
-                sx = vp_x + ((cx / cw) * 0.5f + 0.5f) * vp_w;
-                sy = vp_y + (0.5f - (cy / cw) * 0.5f) * vp_h;
-            } else if (std::fabs(cw2) > 1e-5f && std::fabs(cx2 / cw2) <= 2.5f && std::fabs(cy2 / cw2) <= 2.5f) {
+            if (std::fabs(cw2) > 1e-5f && std::fabs(cx2 / cw2) <= 2.5f && std::fabs(cy2 / cw2) <= 2.5f) {
                 sx = vp_x + ((cx2 / cw2) * 0.5f + 0.5f) * vp_w;
                 sy = vp_y + (0.5f - (cy2 / cw2) * 0.5f) * vp_h;
+            } else if (std::fabs(cw) > 1e-5f && std::fabs(cx / cw) <= 2.5f && std::fabs(cy / cw) <= 2.5f) {
+                sx = vp_x + ((cx / cw) * 0.5f + 0.5f) * vp_w;
+                sy = vp_y + (0.5f - (cy / cw) * 0.5f) * vp_h;
             } else if (std::fabs(px) <= 1.5f && std::fabs(py) <= 1.5f) {
                 sx = vp_x + (px * 0.5f + 0.5f) * vp_w;
                 sy = vp_y + (0.5f - py * 0.5f) * vp_h;
