@@ -1530,3 +1530,31 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - `TileDataModelChildItem` now passes all property/enumerator checks (`+0x82ed0`, `+0x84b22`, `+0x84ac6`, `+0x82cf4`), but `StartMenu.dll` still has not attached a renderable leaf visual (`ClearRTV=0`, `Draw=0`, `nonzero_px=0`). Next sprint should trace what `StartMenu.dll+0x82f6a` does with the instantiated child tile object (and its GUID `{...4278-4dc2-8f82-24ff6fc4c3d0}`) to see why no `UIXRender.dll` content visual (`+0x32f8`/`+0x3e24`/`+0x15920`/`+0x15a68`) is created.
+
+
+---
+
+## 58. Phase 5C.48 — Revert 5C.47 `TileDataModelChildItem` Fault & Map `UIXRender.dll` Leaf-Visual Class Table
+
+### 1. Root-Cause Investigation & Findings
+- **5C.47 Regression Diagnosis**:
+  - Inspected `/tmp/ffubox_5c47_iter2.log`: yielding `TileDataModelChildItem` from `TileDataModelItemEnum::vtable[3]` caused a null-dereference fault (`Memory fault (read32) at VA=0x0 PC=0x24bfd1e LR=0x24bfd19 R0=0x0`) before Tick #500 (`Watchdog timeout: no`), which dropped `Msgs enqueued/dispatched` from `18521/18521` to `2555/2535` and prevented the Tick #500 `tree_nodes` walk from running.
+  - Reverted `TileDataModelChildItem` / `TileDataModelEmptyEnum` in [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp), immediately restoring `CPU LastError=<none>`, `Watchdog timeout=yes`, `Msgs enqueued/dispatched=18521/18521`, and `tree_nodes=76` (`vtables={ +0x2128:76 }`).
+- **`UIXRender.dll` Leaf-Visual Class Table (`.data+0xa005c`) & `UIXn.dll` Mapping**:
+  - Mapped the 20-byte class descriptor table at `UIXRender.dll` `.data+0xa005c..+0xa0124` for the 4 renderable leaf-visual classes and the container visual:
+    - `+0xa0098` (factory `+0x81811`, vtable `+0x15920`): `Splash::Rendering::VideoSprite`
+    - `+0xa00ac` (factory `+0x821cd`, vtable `+0x15a68`): `Splash::Rendering::Dx11Visual`
+    - `+0xa00c0` (factory `+0x52e21`, vtable `+0x32f8`): `Splash::Rendering::WindowSprite`
+    - `+0xa00d8` (factory `+0x4e6dd`, vtable `+0x3e24`): `Splash::Rendering::Sprite3d`
+    - `+0xa00ec` (factory `+0x3a4d5`, vtable `+0x2128`): `Splash::Rendering::Visual` (all 76 nodes currently in `r1_14`)
+  - Located `Splash::Rendering::Sprite3d` (`rva=0x1986fc`) and `RemoteSprite3d` (`rva=0x13f8e4`, class ID `0x00490395`, ctor `+0x7c2ec`) in `UIXn.dll`.
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=953`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `Watchdog timeout=yes`, `CPU LastError=<none>`, `syscalls=13156`, `unimpl_nt=1` (`NtGetNlsSectionPtr`), `win32k=11`, `modules=103`, `threads=14`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=10`, `Msgs enqueued/dispatched=18521/18521`.
+- `D3D11Hle`: `Present=2 (callback=2, 1440x2560, nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Textures=4`, `RTVs/SRVs=0/2`, `VS/PS=0/0`.
+- Visual tree: `r1_14=0x31a15f0`, `tree_nodes=76`, `nonzero_4c=0`, `vtables={ +0x2128:76 }`.
+
+### 3. Next Blocker
+- `UIXn.dll` creates 76 `Splash::Rendering::Visual` containers (`+0x2128`) but 0 `Splash::Rendering::Sprite3d` (`+0x3e24`, `RemoteSprite3d` class ID `0x00490395`) leaf visuals. Next sprint should trace `UIXn.dll` `RemoteSprite3d` (`+0x7c2ec`) instantiation from `ColorFill`/`Graphic`/`Text` `ViewItem`s (and check why `TileDataModelChildItem` faulted at `StartMenu.dll+0x5fd1e` when yielded) so at least one `Sprite3d` attaches under `r1_14` (`[r1_14+0x4c] > 0`).
