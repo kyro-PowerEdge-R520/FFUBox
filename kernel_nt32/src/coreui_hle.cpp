@@ -525,14 +525,12 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             return;
         }
         if (slot == 5) {
-            // ICoreUI::vtable[5](this, &out_endpoint_id)
-            uint32_t id = 0;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                id = next_id_++;
-            }
-            if (a1 != 0) tc.Arena().WriteValue(a1, id);
-            std::fprintf(stderr, "    -> vtable[5] out_id=0x%x\n", id);
+            // ICoreUI::vtable[5](this, &out_obj)
+            // UIXRender.dll+0x4124e stores *a1 at [r5+0xb4] (== [r4+0xdc]) and calls
+            // vtable[11](this, bool* pOut) on it at UIXRender.dll+0x3c198..+0x3c1a4.
+            const GuestAddr fake = MakeFakeComObject("CoreUIHelper5", 32);
+            if (a1 != 0) tc.Arena().WriteValue(a1, fake);
+            std::fprintf(stderr, "    -> vtable[5] out_obj=0x%x\n", fake);
             tc.SetReturnU32(S_OK);
             return;
         }
@@ -988,6 +986,19 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
                 id = next_id_++;
             }
             if (a1 != 0) tc.Arena().WriteValue(a1, id);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "CoreUIHelper5") == 0) {
+        if (slot == 11) {
+            // UIXRender.dll+0x3c198..+0x3c1ac: vtable[11](this, bool* pOut)
+            // When *pOut == 0, UIXRender branches to +0x3c41e, clears [r6+0x442]=0,
+            // and re-enters the normal render loop at +0x3c1bc for Frame #2+.
+            if (a1 != 0) tc.Arena().WriteValue(a1, uint8_t{0});
             tc.SetReturnU32(S_OK);
             return;
         }

@@ -1378,3 +1378,26 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - On the tick immediately following `Present #1` (when `[r6+0x442]` is now `1`), `tid=120` faults at `UIXRender.dll+0x3c192..+0x3c1a0` (`Memory fault (read32) at VA=0x105`, `R0=0x105`) because `[r4+0xdc]` contains `0x105` instead of a valid COM pointer for `vtable[11]` (`+0x2c`). In addition, Frame #1 presented with `ClearRTV=0` / `Draw*=0` (`nonzero_px=0`), so the next sprint should fix `[r4+0xdc]` (so `tid=120` survives post-Present ticks) and trace why `+0x3beb8` didn't yet emit `CreateRenderTargetView` / `ClearRTV` / `Draw*` on Frame #1.
+
+
+---
+
+## 52. Phase 5C.42 — Fix Post-Present `tid=120` Fault (`ICoreUI::vtable[5]`) & Advance to `Present=2`
+
+### 1. Root-Cause Investigation & Fixes
+- **Iteration 1 — `ICoreUI::vtable[5]` Returns COM Object (`CoreUIHelper5`), Not Integer ID** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Narrowly disassembled `UIXRender.dll+0x3c114..+0x3c1bc` and `+0x41238..+0x41268`. When `[r6+0x442] == 1` (immediately after `Present #1`), `+0x3c198` loads `r3 = [r4+0xdc]` (where `r4 = [r6+0x8]`, so `r4+0xdc == tick_ctx+0xb4 == 0x245182c`) and calls `r3->vtable[11](this, bool* pOut)`.
+  - Traced `0x245182c` to `UIXRender.dll+0x4124e`, which calls `ICoreUI::vtable[5](this, &out_obj)`. Previously, `ICoreUI::vtable[5]` wrote `next_id_++` (`0x105`) instead of a COM object pointer, causing the `VA=0x105` fault on `tid=120`.
+  - Changed `ICoreUI::vtable[5]` to allocate and return a 32-slot fake `CoreUIHelper5` COM object, eliminating the `tid=120` fault completely.
+- **Iteration 2 — `CoreUIHelper5::vtable[11]` Clears `[r6+0x442]` for Frame #2+** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Disassembly of `UIXRender.dll+0x3c198..+0x3c1bc` and `+0x3c41e..+0x3c422` showed that when `CoreUIHelper5::vtable[11](this, bool* pOut)` writes `*pOut = 0`, `UIXRender.dll` branches to `+0x3c41e`, clears `[r6+0x442] = 0`, and re-enters the normal render loop at `+0x3c1bc`.
+  - Updated `CoreUIHelper5::vtable[11]` to write `*pOut = 0` (`S_OK`), advancing `StartHost.exe` to **2 `IDXGISwapChain::Present` calls** (`Present=2`, `100%` message dispatch `18521/18521`, `12844` syscalls, zero worker faults).
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=937`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `Watchdog timeout=yes`, `CPU LastError=<none>`, `syscalls=12844`, `unimpl_nt=1` (`NtGetNlsSectionPtr`), `win32k=11`, `modules=103`, `threads=13`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=10`, `Msgs enqueued/dispatched=18521/18521`, `vtable[28]=19761`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Present=2 (callback=2, 1440x2560, nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=4` (`1440x2560` backbuffer + two `1024x1024` SRV atlases + `32x32` upload texture `nonZero=yes (21 B)`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+
+### 3. Next Blocker
+- In `UIXRender.dll+0x3bef8..+0x3bf42`, `[r4+0x444]->vtable[6]()` (`+0x18`) returns `0`, causing `cbz r6, 0x1003bfa6` at `+0x3bf36` to skip `[r4+0x444]->vtable[10]()` (`+0x28`, the D3D11 RTV/ClearRTV/Draw pass). Next sprint should inspect `[r4+0x444]->vtable[6]` to see what dirty-state or visual-tree condition is keeping it from returning non-zero.
