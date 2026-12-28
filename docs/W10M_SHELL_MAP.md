@@ -1476,3 +1476,30 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - To attach the first renderable leaf visual (`+0x32f8`/`+0x3e24`/`+0x15920`/`+0x15a68`, `[r1_14+0x4c] > 0`), `TileDataModelItem` (`vtable[5]`/`[6]`/`[14]`) and `TileDataModelObj::vtable[9]`/`[12]` need real property/tile metadata (or `StartMenu.dll` needs a valid `LayoutModification.xml` / `TileCache_6_0_*.bin` so `startlayoutinitializationstatics.cpp(113)` succeeds) so `StartHost.exe` creates and attaches at least one tile/text/background content visual.
+
+
+---
+
+## 56. Phase 5C.46 — `TileDataModelItem` Property/Enumerator Stubs (`vtable[5]`/`[6]`/`[10]`/`[14]`) & Clean Single-Group Yield
+
+### 1. Root-Cause Investigation & Findings
+- **Disassembly of `UIXRender.dll` Renderable Visual Vtables & `StartMenu.dll` `TileDataModelItem` Callers**:
+  - Located constructor literal-pool references for all 4 renderable `Visual` subclasses in `UIXRender.dll` (`+0x32f8` at `0x45c70`, `+0x3e24` at `0x4e784`/`0x6a574`, `+0x15920` at `0x815d8`/`0x81860`, `+0x15a68` at `0x81fe0`/`0x82094`).
+  - Narrowly disassembled `StartMenu.dll` callers of `TileDataModelItem`:
+    - `vtable[5]` (`+0x82ec4..+0x82ed0`): writes a 16-byte item ID/GUID to `*a1` (`sp+0x20`).
+    - `vtable[6]` (`+0x84b14..+0x84b40`): returns an `IStream*` in `*a2` (`sp`), which `StartMenu.dll` reads 4 bytes from via `SHCORE.dll!IStream_Read` (`IAT 0x10116064`) and compares against `3` (`cmp r3, #0x3` at `+0x82ef4`).
+    - `vtable[10]` (`+0x82cf0`, `+0xe194e`) and `vtable[14]` (`+0xe130c`): return a child enumerator (`IUnknown*` whose `vtable[3]` is `Next()`) in `*a1`; Iteration 1 showed that leaving `vtable[10]` unimplemented caused a null-deref on the worker thread (`tree_nodes` dropped `76 -> 15`).
+- **Iteration 1 & 2 Fixes** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Added `"TileDataModelItem"` and `"TileDataModelItemEnum"` to `QueryInterface` (`slot == 0`).
+  - Updated `TileDataModelSubObj::vtable[3]` (`Next`) to yield 1 `TileDataModelItem` on the first call per sub-object and `S_FALSE` thereafter.
+  - Implemented `TileDataModelItem::vtable[5]` (non-zero 16-byte ID), `vtable[6]` (`TileDataModelStream` yielding 4-byte `uint32_t(3)`), `vtable[10]`/`vtable[14]` (`TileDataModelItemEnum`), and `TileDataModelItemEnum::vtable[3]` (`S_FALSE`).
+  - Iteration 2 restored `tree_nodes=76` (`vtables={ +0x2128:76 }`), eliminated the worker-thread fault, and advanced `StartHost.exe` to `syscalls=14088` (+1705), `threads=14` (+1), and `11` `startlayoutinitializationstatics.cpp(113)` probes with zero faults.
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=927`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `Watchdog timeout=yes`, `CPU LastError=<none>`, `syscalls=14088`, `unimpl_nt=1` (`NtGetNlsSectionPtr`), `win32k=11`, `modules=103`, `threads=14`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=10`, `Msgs enqueued/dispatched=18521/18521`, `vtable[28]=19767`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Present=2 (callback=2, 1440x2560, nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=4`, `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+
+### 3. Next Blocker
+- `TileDataModelSubObj::vtable[3]` now cleanly yields a `type=3` group `TileDataModelItem`, but its child enumerator (`TileDataModelItemEnum::vtable[3]`) still returns `S_FALSE` (0 child tiles), leaving `r1_14` at `76` `+0x2128` container visuals (`[r1_14+0x4c] == 0`). Next sprint should yield a child tile item from `TileDataModelItemEnum::vtable[3]` (with tile properties for `+0x84ac6`) and/or check `StartPage.uix` page activation so at least one renderable leaf visual (`+0x32f8`/`+0x3e24`/`+0x15920`/`+0x15a68`) attaches under `r1_14`.
