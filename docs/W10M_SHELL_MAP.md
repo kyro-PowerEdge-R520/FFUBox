@@ -1452,3 +1452,27 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - `r1_14` contains 76 `UIXRender.dll+0x2128` container visuals (`nonzero_4c=0`), and `StartHost.exe` logs 8× `startlayoutinitializationstatics.cpp(113) ReturnHr 80070002` (missing `LayoutModification.xml` / `TileCache_6_0_*.bin`) while `TileDataModelObj` stubs (`vtable[7]/[9]/[12]/[13]`) return empty tile data. Next sprint should inspect `StartMenu.dll` around `TileDataModelObj::vtable[9]/[12]/[13]` and `UIXRender.dll` leaf-visual creation to populate at least one live tile/background content visual (`[node+0x4c] > 0`) so `+0x3f224` emits the first `CreateRenderTargetView` / `ClearRTV` / `Draw*` / `nonzero_px > 0`.
+
+
+---
+
+## 55. Phase 5C.45 — Visual-Tree Vtable Tally (`+0x2128` vs. 4 Renderable Subclasses) & `TileDataModelItem` Probe
+
+### 1. Root-Cause Investigation & Findings
+- **Disassembly of `UIXRender.dll` Visual Vtables (`+0x2128` vs. Renderable Subclasses)**:
+  - Inspected `UIXRender.dll+0x2128` (`vt[6]=+0x35678`, `vt[7]=+0x52d50` returning `0` — non-renderable container visual).
+  - Enumerated all `Visual` subclasses sharing `vt[3]=+0x360a4` in `UIXRender.dll`: exactly 4 renderable leaf/content visual vtables exist (`+0x32f8` with `vt[6]=+0x45790`, `+0x3e24` and `+0x15920` with `vt[6]=+0x2c528`, and `+0x15a68` with `vt[6]=+0x821b0`), all overriding `vt[7]=+0x5973c` (`return 1;`) so `vt[6]` increments `[node+0x4c]`.
+- **Tick #500 Visual-Tree Vtable Tally (Confirmed Case B)** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Enhanced the Tick #500 DFS walk of `r1_14` to tally distinct vtable RVAs across all 76 nodes: **`tree_nodes=76 nonzero_4c=0 vtables={ +0x2128:76 }`** — 100% of the 76 nodes are empty container visuals (`+0x2128`), with zero `+0x32f8`/`+0x3e24`/`+0x15920`/`+0x15a68` content visuals attached.
+- **Iteration 1 & 2 (`TileDataModelItem` Probe & Disassembly)**:
+  - Disassembled `StartMenu.dll` callers of `TileDataModelObj::vtable[9]` (`+0x5f2c2`), `vtable[12]` (`+0xcade4`), and `TileDataModelSubObj::vtable[3]` (`+0x82d10`).
+  - Yielding 1 fake `TileDataModelItem` from `TileDataModelSubObj::vtable[3]` advanced `StartMenu.dll` into `TileDataModelItem::vtable[5]` (`+0x82ed0`), `vtable[6]` (`+0x84b22`, expects non-null property object in `*a2`), and `vtable[14]` (`+0xe1316`, expects non-null sub-object in `*a1`); because those returned null, `StartMenu.dll+0xe1326` exited early and `tree_nodes` dropped from `76` to `15`. Reverted the unpopulated `TileDataModelItem` yield to keep `tree_nodes=76` and zero faults.
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=945`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `Watchdog timeout=yes`, `CPU LastError=<none>`, `syscalls=12383`, `unimpl_nt=1` (`NtGetNlsSectionPtr`), `win32k=11`, `modules=103`, `threads=13`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=10`, `Msgs enqueued/dispatched=18521/18521`, `vtable[28]=19628`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Present=2 (callback=2, 1440x2560, nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=4`, `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+
+### 3. Next Blocker
+- To attach the first renderable leaf visual (`+0x32f8`/`+0x3e24`/`+0x15920`/`+0x15a68`, `[r1_14+0x4c] > 0`), `TileDataModelItem` (`vtable[5]`/`[6]`/`[14]`) and `TileDataModelObj::vtable[9]`/`[12]` need real property/tile metadata (or `StartMenu.dll` needs a valid `LayoutModification.xml` / `TileCache_6_0_*.bin` so `startlayoutinitializationstatics.cpp(113)` succeeds) so `StartHost.exe` creates and attaches at least one tile/text/background content visual.

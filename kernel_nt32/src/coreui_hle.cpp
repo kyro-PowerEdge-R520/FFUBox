@@ -386,30 +386,39 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                             Logger::Instance().Log(LogTag::THUNK, oss.str());
                             std::fprintf(stderr, "  %s\n", oss.str().c_str());
                         } else if (tick_num == 500 && r1_14 != 0 && r1_14_4c == 0 && r3_444 != 0) {
-                            // Phase 5C.44: walk r1_14's visual tree (first_child=+0x1c, next_sibling=+0x24)
-                            // to see whether StartHost populated child visuals with [node+0x4c]==0.
+                            // Phase 5C.45: walk r1_14's visual tree (first_child=+0x1c, next_sibling=+0x24)
+                            // and tally distinct vtables + key fields across all nodes.
                             uint32_t total_nodes = 0, nonzero_4c = 0;
+                            std::unordered_map<uint32_t, uint32_t> vt_counts;
                             std::vector<uint32_t> stack;
                             stack.push_back(r1_14);
                             std::ostringstream sample;
+                            uint32_t root_vt = 0;
+                            arena_->ReadValue(r1_14 + 0x00, root_vt);
+                            uint32_t uix_base = (root_vt >= 0x2128u) ? (root_vt - 0x2128u) : 0;
                             while (!stack.empty() && total_nodes < 256) {
                                 uint32_t n = stack.back();
                                 stack.pop_back();
-                                uint32_t vt = 0, fc = 0, ns = 0, f44 = 0, f4c = 0;
+                                uint32_t vt = 0, fc = 0, ns = 0, f44 = 0, f4c = 0, f50 = 0, f54 = 0;
                                 arena_->ReadValue(n + 0x00, vt);
                                 arena_->ReadValue(n + 0x1c, fc);
                                 arena_->ReadValue(n + 0x24, ns);
                                 arena_->ReadValue(n + 0x44, f44);
                                 arena_->ReadValue(n + 0x4c, f4c);
+                                arena_->ReadValue(n + 0x50, f50);
+                                arena_->ReadValue(n + 0x54, f54);
+                                ++vt_counts[vt];
                                 if (f4c != 0) ++nonzero_4c;
-                                if (total_nodes < 6) {
+                                if (vt != root_vt || total_nodes < 4) {
                                     sample << " [#" << std::dec << total_nodes
                                            << " 0x" << std::hex << n
-                                           << " vt=0x" << vt
+                                           << " vt=+0x" << (vt >= uix_base ? (vt - uix_base) : vt)
                                            << " fc=0x" << fc
                                            << " ns=0x" << ns
                                            << " f44=0x" << f44
-                                           << " f4c=" << std::dec << f4c << "]";
+                                           << " f4c=" << std::dec << f4c
+                                           << " f50=0x" << std::hex << f50
+                                           << " f54=0x" << f54 << "]";
                                 }
                                 ++total_nodes;
                                 if (ns != 0) stack.push_back(ns);
@@ -418,8 +427,13 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                             std::ostringstream oss;
                             oss << "[HLE-DISPATCH] Tick #500 r1_14=0x" << std::hex << r1_14
                                 << " tree_nodes=" << std::dec << total_nodes
-                                << " nonzero_4c=" << nonzero_4c
-                                << sample.str();
+                                << " nonzero_4c=" << nonzero_4c << " vtables={";
+                            for (const auto& kv : vt_counts) {
+                                oss << " +0x" << std::hex
+                                    << (kv.first >= uix_base ? (kv.first - uix_base) : kv.first)
+                                    << ":" << std::dec << kv.second;
+                            }
+                            oss << " }" << sample.str();
                             Logger::Instance().Log(LogTag::THUNK, oss.str());
                             std::fprintf(stderr, "  %s\n", oss.str().c_str());
                         }
