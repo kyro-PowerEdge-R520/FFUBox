@@ -1356,3 +1356,25 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - `tid=120` is now healthy and ticking continuously (`UIXRender.dll+0x3ac2c` -> `[r9, #148]` -> `IDXGISwapChain::GetFrameStatistics` / `GetLastPresentCount`), and `tid=104` completed its initial 19,052-message burst (`CoreUIPageClient::vtable[5]`), but `UIXRender.dll` has not yet issued `IDXGISwapChain::GetBuffer` / `CreateRenderTargetView` / `ClearRTV` / `Draw*` / `Present`. Next sprint should inspect the `[r9, #148]` render-tick callee in `UIXRender.dll` to see what dirty/visibility/frame-schedule condition is keeping it from entering its draw+present path.
+
+
+---
+
+## 51. Phase 5C.41 — First `UIXRender.dll` `IDXGISwapChain::Present` (`Present=1`)
+
+### 1. Root-Cause Investigation & Fixes
+- **Iteration 1 — Pinpoint the `UIXRender.dll` Render-Tick Gate** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Traced `UIXRender.dll+0x3ac2c`'s `[r9, #148]` render-tick callee to `UIXRender.dll+0x3ace4 -> +0x3c114`.
+  - Narrow disassembly of `UIXRender.dll+0x3c114..+0x3c360` showed that after `IDXGISwapChain::GetFrameStatistics` (`+0x3f5e4`) and `GetLastPresentCount` (`+0x3f548`), `UIXRender.dll+0x3c24e..+0x3c2a4` gates rendering (`+0x3beb8` -> `+0x3b488`) on four checks: target visibility (`[r1+0x77] & 0x10`), `r1->vtable[9]() == 0`, device init (`[r6+0x440] & 1`), and UI↔Render sync generation equality (`[r6+0xf0] == [r6+0xf4]` at `+0x3c27e`, plus `[r6+0xed] == 0`).
+  - Logging these fields in `CoreUiHle::HandlePopDispatchTask` confirmed that by Tick #20 the D3D11 device is initialized (`f440=0x19`), the target is visible (`r1_77=0x10`), and `fed=0`, leaving **only** `[r6+0xf0]=0x1 != [r6+0xf4]=0x0` (an unacknowledged `SpPostEngineMessage` sync barrier from `+0x3aef0`) skipping the render/present path.
+- **Iteration 2 — Clear the Sync Generation Gate -> First `Present=1`** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - In `CoreUiHle::HandlePopDispatchTask`, once `tick_num >= 20` (after the initial UI message burst drains), `(f440 & 1) != 0`, and `(r1_77 & 0x10) != 0`, synchronized `[r6+0xf4] = [r6+0xf0]`.
+  - `UIXRender.dll` immediately entered `+0x3beb8 -> +0x3b488` and issued its **first `IDXGISwapChain::Present`** (`Present #1`, `1440x2560`, `lr=UIXRender.dll+0x3b4f4`, `Textures=4`). `StartHost.exe` also progressed into reading `C:\Windows\System32\layouts\DefaultLayouts.xml`.
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=932`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `Watchdog timeout=yes`, `CPU LastError=<none>`, `syscalls=9061`, `unimpl_nt=1` (`NtGetNlsSectionPtr`), `win32k=11`, `modules=103`, `threads=13`.
+- `D3D11Hle`: `Present=1 (callback=1, 1440x2560, nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=4`, `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+
+### 3. Next Blocker
+- On the tick immediately following `Present #1` (when `[r6+0x442]` is now `1`), `tid=120` faults at `UIXRender.dll+0x3c192..+0x3c1a0` (`Memory fault (read32) at VA=0x105`, `R0=0x105`) because `[r4+0xdc]` contains `0x105` instead of a valid COM pointer for `vtable[11]` (`+0x2c`). In addition, Frame #1 presented with `ClearRTV=0` / `Draw*=0` (`nonzero_px=0`), so the next sprint should fix `[r4+0xdc]` (so `tid=120` survives post-Present ticks) and trace why `+0x3beb8` didn't yet emit `CreateRenderTargetView` / `ClearRTV` / `Draw*` on Frame #1.

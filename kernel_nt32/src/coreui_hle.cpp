@@ -332,13 +332,68 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
         if (have_tick) {
             const uint8_t zeros[16]{};
             arena_->WriteDirect(tick_deadline_va, zeros, sizeof(zeros));
-            if (tick_num <= 5) {
+            // Phase 5C.41: UIXRender.dll+0x3c27e gates rendering on [r6+0xf0] == [r6+0xf4]
+            // (UI<->Render sync generation). Once the device is initialized (f440 & 1),
+            // the target is visible (r1_77 & 0x10), and the initial UI message burst has
+            // drained (tick_num >= 20), advance the acked generation [r6+0xf4] = [r6+0xf0]
+            // so UIXRender enters its render/present path (0x1003beb8 -> 0x1003b488).
+            if (tick_num >= 20) {
+                uint32_t r6 = 0, c78 = 0, r3_444 = 0, r1 = 0, f240 = 0, f244 = 0;
+                uint8_t f440 = 0, r1_77 = 0;
+                arena_->ReadValue(tick_ctx + 148, r6);
+                if (r6 != 0) {
+                    arena_->ReadValue(r6 + 0x440, f440);
+                    arena_->ReadValue(r6 + 0xf0, f240);
+                    arena_->ReadValue(r6 + 0xf4, f244);
+                    arena_->ReadValue(r6 + 0x78, c78);
+                    if (c78 != 0) arena_->ReadValue(c78, r3_444);
+                    if (r3_444 != 0) arena_->ReadValue(r3_444 + 4, r1);
+                    if (r1 != 0) arena_->ReadValue(r1 + 0x77, r1_77);
+                    if ((f440 & 0x1u) != 0 && (r1_77 & 0x10u) != 0 && f240 != f244) {
+                        arena_->WriteValue(r6 + 0xf4, f240);
+                        std::ostringstream oss;
+                        oss << "[HLE-DISPATCH] Tick #" << std::dec << tick_num
+                            << " cleared UIXRender sync gate [r6+0xf4] 0x" << std::hex
+                            << f244 << " -> 0x" << f240;
+                        Logger::Instance().Log(LogTag::THUNK, oss.str());
+                        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+                    }
+                }
+            }
+            if (tick_num <= 5 || tick_num == 20 || tick_num == 100) {
+                uint32_t r6 = 0, c7c = 0, c78 = 0, r3_444 = 0, r1 = 0, r1_vt9 = 0;
+                uint32_t f240 = 0, f244 = 0;
+                uint8_t f440 = 0, f442 = 0, fed = 0, r1_77 = 0;
+                arena_->ReadValue(tick_ctx + 148, r6);
+                if (r6 != 0) {
+                    arena_->ReadValue(r6 + 0x7c, c7c);
+                    arena_->ReadValue(r6 + 0x78, c78);
+                    arena_->ReadValue(r6 + 0x440, f440);
+                    arena_->ReadValue(r6 + 0x442, f442);
+                    arena_->ReadValue(r6 + 0xed, fed);
+                    arena_->ReadValue(r6 + 0xf0, f240);
+                    arena_->ReadValue(r6 + 0xf4, f244);
+                    if (c78 != 0) arena_->ReadValue(c78, r3_444);
+                    if (r3_444 != 0) arena_->ReadValue(r3_444 + 4, r1);
+                    if (r1 != 0) {
+                        arena_->ReadValue(r1 + 0x77, r1_77);
+                        uint32_t vt = 0;
+                        arena_->ReadValue(r1, vt);
+                        if (vt != 0) arena_->ReadValue(vt + 0x24, r1_vt9);
+                    }
+                }
                 std::ostringstream oss;
                 oss << "[HLE-DISPATCH] Tick #" << std::dec << tick_num
                     << " coreui=0x" << std::hex << coreui_va
                     << " fn=" << kernel_->SymbolizeAddress(tick_fn)
                     << " ctx=0x" << tick_ctx
-                    << " deadline=0x" << tick_deadline_va;
+                    << " r6=0x" << r6 << " c7c=" << std::dec << c7c
+                    << " f440=0x" << std::hex << static_cast<uint32_t>(f440)
+                    << " f442=" << static_cast<uint32_t>(f442)
+                    << " fed=" << static_cast<uint32_t>(fed)
+                    << " f240/244=0x" << f240 << "/0x" << f244
+                    << " r1=0x" << r1 << " r1_77=0x" << static_cast<uint32_t>(r1_77)
+                    << " vt9=" << kernel_->SymbolizeAddress(r1_vt9);
                 Logger::Instance().Log(LogTag::THUNK, oss.str());
                 std::fprintf(stderr, "  %s\n", oss.str().c_str());
             }
