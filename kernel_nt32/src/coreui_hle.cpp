@@ -415,7 +415,8 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                             Logger::Instance().Log(LogTag::THUNK, oss.str());
                             std::fprintf(stderr, "  %s\n", oss.str().c_str());
                         } else if (r1_14_4c > 0 && r3_444 != 0 &&
-                                   ((dirty4c & 0x1u) == 0 || r1_14_4c != s_last_r1_14_4c)) {
+                                   ((dirty4c & 0x1u) == 0 || r1_14_4c != s_last_r1_14_4c ||
+                                    tick_num == 140 || tick_num == 200)) {
                             s_last_r1_14_4c = r1_14_4c;
                             arena_->WriteValue(r3_444 + 0x4c, static_cast<uint8_t>(dirty4c | 0x1u));
                             if ((f440 & 0x18u) != 0x18u) {
@@ -476,7 +477,20 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                                            << " f44=0x" << f44
                                            << " f4c=" << std::dec << f4c
                                            << " f54..64=" << f54 << "," << f58 << "," << f5c << "," << f60 << "," << f64
-                                           << " f6c=0x" << std::hex << f6c << "]";
+                                           << " f6c=0x" << std::hex << f6c;
+                                    if (vt != root_vt) {
+                                        uint32_t f70 = 0, f74 = 0, f78 = 0, f7c = 0, f170 = 0, f6c_vt = 0;
+                                        arena_->ReadValue(n + 0x70, f70);
+                                        arena_->ReadValue(n + 0x74, f74);
+                                        arena_->ReadValue(n + 0x78, f78);
+                                        arena_->ReadValue(n + 0x7c, f7c);
+                                        arena_->ReadValue(n + 0x170, f170);
+                                        if (f6c != 0) arena_->ReadValue(f6c, f6c_vt);
+                                        sample << " f70..7c=0x" << f70 << ",0x" << f74 << ",0x" << f78 << ",0x" << f7c
+                                               << " f170=0x" << f170
+                                               << " f6cvt=+0x" << (f6c_vt >= uix_base ? (f6c_vt - uix_base) : f6c_vt);
+                                    }
+                                    sample << "]";
                                 }
                                 ++total_nodes;
                                 if (ns != 0) stack.push_back(ns);

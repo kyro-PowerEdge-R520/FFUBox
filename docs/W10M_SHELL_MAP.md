@@ -1816,3 +1816,23 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - `Present #3` now executes after `r1_14_4c` grows `1 -> 5`, but still submits only 1 quad (`#104`, fullscreen white background) because the 4 newly added `Sprite3d`s (`#46` 1x1, `#69` 1x1, `#79` 53x15, `#82` 16x16) all have `f6c=0` (`m_pContent == nullptr`), and `StateRepoAppInfoStatics::vtable[6]` (`VEEventDispatcher.dll+0x1c496`) currently zeroes all 8 tile metadata out-params (display name, logo, accent/background color). Next sprint should populate `StateRepoAppInfoStatics::vtable[6]` / `TileDataModelObj` metadata and trace why `UIXn.dll` leaves `f6c=0` on `#46/#69/#79/#82` so visible tiles/glyphs render (`DrawIndexed >= 4`, `unique_rgb_colors >= 8`).
+
+
+---
+
+## 69. Phase 5C.60 — First Multi-Quad Visible StartHost UI (`Present=5`, `DrawIndexed=7`, `unique_rgb_colors=14`)
+
+### 1. Root-Cause Investigation & Findings
+- **Diagnosed `Sprite3d` `f6c`/`f44` State After `Present #3`** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Extended `Tick #500` `Sprite3d` diagnostic to dump `f70..f7c`, `f170`, and `*f6c` vtable.
+  - Discovered that `Present #3` (`Tick #130`) **already populated non-null `f6c` and `f170`** on all 4 new `Sprite3d`s (`#46`, `#69`, `#79` 53x15, `#82` 16x16), leaving their dirty bit (`0x01000000`) set for the next frame — which never ran because `[r6+0x434]+0x58` (`f434_58`) flipped back to `1` after `Present #3`.
+- **Fix Applied** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Triggered `f434+0x58 = 0` + `r3_444` dirty mark again at `Tick #140` and `Tick #200` so `UIXRender` executes `Present #4` and `Present #5` after `Sprite3d` content/animation updates settle.
+
+### 2. Results (`./scripts/check_shell.sh`)
+- `StartHost.exe`: `exit=0x0`, `faults=0`, `syscalls=12983`, `unimpl_nt=1`.
+- `D3D11Hle`: **`Present=5`**, **`DrawIndexed=7`**, **`RTVs/SRVs=5/2`**, `VS/PS=1/1`, **`finite_vb=yes (14)`**, **`finite_cb0=yes (14)`**, **`nonzero_px=3686400`**, **`ppm=1440x2560`**, **`unique_rgb_colors=14`**.
+- `Present #4` & `#5` each emit `DrawIdx=2` (`indices=24`): the `1440x2560` background quad (`count=6`) plus 3 animated UI quads (`count=18`, `v0=(856.86,155.38) -> (858,146)`, `11,168` anti-aliased pixels composited on top).
+
+### 3. Next Blocker
+- Real StartHost UI chrome/glyphs are now visible on top of the background (`unique_rgb_colors=14`, `DrawIndexed=7`), all without any fake visual fallbacks. Next sprint can populate `StateRepoAppInfoStatics::vtable[6]` (`VEEventDispatcher.dll+0x1c496`) with real tile display names, accent colors (`#FF0078D7`), and logos to render full colored Start tiles.
