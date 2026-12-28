@@ -1795,3 +1795,24 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - `VB`, `VS CB0`, and all 105 `UIXRender` visuals are now finite and `PS SRV0` is populated, without any `NaN` fallback. Only the fullscreen background quad (`#104`) is currently textured/drawn (`unique_rgb_colors=1`); the remaining 4 `Sprite3d`s have `f6c=0` and `StartMenu.dll` still logs `startlayoutinitializationstatics.cpp(113) 0x80070002` (missing `LayoutModification.xml` / `TileCache_6_0_*.bin`) with minimal `TileDataModelObj` stubs. Next sprint should supply real tile properties/accent colors/bitmaps via `TileDataModel*` or `LayoutModification.xml` so `StartHost.exe` renders multi-colored Start tiles (`unique_rgb_colors >= 8`).
+
+
+---
+
+## 68. Phase 5C.59 — `UIXRender` Post-Frame-2 `f434+0x58` Gate Fix (`Present=3`, `DrawIndexed=3`, `1440x2560`) & `RasterizeDrawLocked` Alpha Blending
+
+### 1. Root-Cause Investigation & Findings
+- **Post-Frame-2 `Present`/`DrawIndexed` Gate (`UIXRender.dll+0x3c1e4`)**:
+  - Narrowly disassembled `UIXRender.dll+0x3c114..+0x3c320` and `+0x3c488`, plus logged `[r6+0x434]+0x58` (`f434_58`), `[r1+0x11b]`, and `[r3_444+0x4c]` across ticks.
+  - After `Present #2` (`Tick #20`), `[r6+0x434]+0x58` flipped `0 -> 1` and stayed stuck at `1` through `Tick #1000` even after `[r6+0x442]` cleared back to `0`. `UIXRender.dll+0x3c1ea` checked `ldrb r3, [r1, #0x58]` and jumped to `+0x3c488 -> +0x3c36a`, skipping `0x1003beb8` (`Render`) and `0x1003b488` (`Present`) even after `r1_14_4c` grew `1 -> 5` at `Tick #130`.
+- **Fixes Applied** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp), [d3d11_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/d3d11_hle.cpp)):
+  - Cleared `[r6+0x434]+0x58 = 0` when `f442 == 0` and `r1_14_4c` advances in `CoreUiHle::PopDispatchTask`.
+  - Added src-over alpha blending (`sa_clamp < 0.999f`) with `BGRA`/`RGBA` channel awareness in `D3D11Hle::RasterizeDrawLocked`.
+
+### 2. Results (`./scripts/check_shell.sh`)
+- `StartHost.exe`: `exit=0x0`, `faults=0`, `syscalls=12594`, `unimpl_nt=1`.
+- `D3D11Hle`: **`Present=3`**, **`DrawIndexed=3`**, **`RTVs/SRVs=3/2`**, `VS/PS=1/1`, `finite_vb=yes (6)`, `finite_cb0=yes (6)`, **`nonzero_px=3686400`**, **`ppm=1440x2560`**, `unique_rgb_colors=1`.
+- Non-DLL `0xC0000034` opens narrowed to 4 paths: `C:\data\users\defapps\appdata\local\packages\start\ac\`, `LayoutModification.xml`, `TileCache_6_0_Header.bin`, and `TileCache_6_0_Data.bin`.
+
+### 3. Next Blocker
+- `Present #3` now executes after `r1_14_4c` grows `1 -> 5`, but still submits only 1 quad (`#104`, fullscreen white background) because the 4 newly added `Sprite3d`s (`#46` 1x1, `#69` 1x1, `#79` 53x15, `#82` 16x16) all have `f6c=0` (`m_pContent == nullptr`), and `StateRepoAppInfoStatics::vtable[6]` (`VEEventDispatcher.dll+0x1c496`) currently zeroes all 8 tile metadata out-params (display name, logo, accent/background color). Next sprint should populate `StateRepoAppInfoStatics::vtable[6]` / `TileDataModelObj` metadata and trace why `UIXn.dll` leaves `f6c=0` on `#46/#69/#79/#82` so visible tiles/glyphs render (`DrawIndexed >= 4`, `unique_rgb_colors >= 8`).

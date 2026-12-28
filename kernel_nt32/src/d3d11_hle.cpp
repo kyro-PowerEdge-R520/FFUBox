@@ -611,10 +611,23 @@ void D3D11Hle::RasterizeDrawLocked(bool indexed, uint32_t count, uint32_t start,
                 }
 
                 uint8_t* dst = row + static_cast<size_t>(x) * 4u;
-                const uint8_t b0 = FloatToU8(is_bgra ? b : r);
-                const uint8_t b1 = FloatToU8(g);
-                const uint8_t b2 = FloatToU8(is_bgra ? r : b);
-                const uint8_t b3 = FloatToU8(a);
+                const float sa_clamp = std::clamp(a, 0.0f, 1.0f);
+                float out_r = r, out_g = g, out_b = b, out_a = sa_clamp;
+                if (sa_clamp > 0.0f && sa_clamp < 0.999f) {
+                    const float dr = dst[is_bgra ? 2 : 0] / 255.0f;
+                    const float dg = dst[1] / 255.0f;
+                    const float db = dst[is_bgra ? 0 : 2] / 255.0f;
+                    const float da = dst[3] / 255.0f;
+                    const float inv_a = 1.0f - sa_clamp;
+                    out_r = r * sa_clamp + dr * inv_a;
+                    out_g = g * sa_clamp + dg * inv_a;
+                    out_b = b * sa_clamp + db * inv_a;
+                    out_a = sa_clamp + da * inv_a;
+                }
+                const uint8_t b0 = FloatToU8(is_bgra ? out_b : out_r);
+                const uint8_t b1 = FloatToU8(out_g);
+                const uint8_t b2 = FloatToU8(is_bgra ? out_r : out_b);
+                const uint8_t b3 = FloatToU8(out_a);
                 if (b0 || b1 || b2 || b3) {
                     dst[0] = b0;
                     dst[1] = b1;
