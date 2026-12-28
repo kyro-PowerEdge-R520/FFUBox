@@ -1401,3 +1401,28 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - In `UIXRender.dll+0x3bef8..+0x3bf42`, `[r4+0x444]->vtable[6]()` (`+0x18`) returns `0`, causing `cbz r6, 0x1003bfa6` at `+0x3bf36` to skip `[r4+0x444]->vtable[10]()` (`+0x28`, the D3D11 RTV/ClearRTV/Draw pass). Next sprint should inspect `[r4+0x444]->vtable[6]` to see what dirty-state or visual-tree condition is keeping it from returning non-zero.
+
+
+---
+
+## 53. Phase 5C.43 — Trace `[r4+0x444]->vtable[6]` / `vtable[10]` & Identify `[r1_14+0x4c] == 0` Root-Visual Gate
+
+### 1. Root-Cause Investigation & Findings
+- **Disassembly of `[r4+0x444]` (`UIXRender.dll+0x3764` vtable)**:
+  - Identified `[r4+0x444]` (`r3_444 = [[r6+0x78]]`) as the `UIXRender.dll+0x3764` surface/render-target wrapper (`vtable[6]` = `+0x3e7ac`, `vtable[7]` = `+0x3e8a8` `MarkDirty`, `vtable[10]` = `+0x3e830` `Render`, `vtable[12]` = `+0x3e884` `EndRender`).
+  - `vtable[6]` (`+0x3e7ac`) returns `[this+0x4c] & 1` (dirty bit).
+  - `vtable[10]` (`+0x3e830`) checks `[this+0x4c] & 1`, `[this+0x38] > 0` (width), and `[this+0x3c] > 0` (height), then calls `+0x3f44c`.
+  - `+0x3f44c` checks `r1_14 = [r1+0x14]` (root visual) != 0, `r1_98 = [r1+0x98]` (D3D11 renderer) != 0, and **`[r1_14+0x4c] > 0`** before calling `+0x3f224` (`vt[13]` / `vt[14]` / `+0x2bab8` / `+0x2bde4` D3D11 RTV/ClearRTV/Draw pass).
+- **Iteration 1 & 2 Runtime Verification** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Logged `r3_444`, `sz`, `dirty4c`, `r1_14`, `r1_98`, and `r1_14_4c` when clearing the sync gate at Tick #20, and added a guard to re-mark `r3_444` dirty (`[r3_444+0x4c] |= 1`) whenever `r1_14_4c > 0` on later ticks.
+  - Observed at Tick #20: `r3_444=0x31a1580`, `sz=1440x2560`, `dirty4c=0x5` (`bit 0 = 1` already set!), `r1_14=0x31a15f0`, `r1_98=0x24523a0`, **`r1_14_4c=0`**.
+  - Thus `vtable[6]` already returned `1` on Frame #1 and `vtable[10]` (`+0x3e830 -> +0x3f44c`) already ran, but `+0x3f478` (`cmp [r1_14+0x4c], #0; ble +0x3f498`) skipped `+0x3f224` and then `vtable[12]` (`+0x3e884`) cleared `dirty4c` bit 0. `r1_14_4c` remained `0` through Tick #1000+.
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=948`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `Watchdog timeout=yes`, `CPU LastError=<none>`, `syscalls=12327`, `unimpl_nt=1` (`NtGetNlsSectionPtr`), `win32k=11`, `modules=103`, `threads=13`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=10`, `Msgs enqueued/dispatched=18521/18521`, `vtable[28]=19622`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Present=2 (callback=2, 1440x2560, nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=4` (`1440x2560` backbuffer + two `1024x1024` SRV atlases + `32x32` upload texture `nonZero=yes (21 B)`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+
+### 3. Next Blocker
+- The D3D11 render pass (`UIXRender.dll+0x3f224`) is gated solely on `[r1_14+0x4c] > 0` (`UIXRender.dll+0x3f478`), where `r1_14 = [r1+0x14]` (`0x31a15f0`) is the root visual. Next sprint should trace what increments `[r1_14+0x4c]` (e.g., attaching StartHost's visual tree to the root visual on `tid=104`, or an unimplemented CoreUI/WinRT/StartMenu call preventing StartHost from building/committing its root visual children).

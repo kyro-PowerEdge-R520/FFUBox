@@ -349,18 +349,47 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                     if (c78 != 0) arena_->ReadValue(c78, r3_444);
                     if (r3_444 != 0) arena_->ReadValue(r3_444 + 4, r1);
                     if (r1 != 0) arena_->ReadValue(r1 + 0x77, r1_77);
-                    if ((f440 & 0x1u) != 0 && (r1_77 & 0x10u) != 0 && f240 != f244) {
-                        arena_->WriteValue(r6 + 0xf4, f240);
-                        std::ostringstream oss;
-                        oss << "[HLE-DISPATCH] Tick #" << std::dec << tick_num
-                            << " cleared UIXRender sync gate [r6+0xf4] 0x" << std::hex
-                            << f244 << " -> 0x" << f240;
-                        Logger::Instance().Log(LogTag::THUNK, oss.str());
-                        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+                    if ((f440 & 0x1u) != 0 && (r1_77 & 0x10u) != 0) {
+                        uint8_t dirty4c = 0;
+                        uint32_t w38 = 0, h3c = 0, r1_14 = 0, r1_98 = 0, r1_14_4c = 0;
+                        if (r3_444 != 0) {
+                            arena_->ReadValue(r3_444 + 0x38, w38);
+                            arena_->ReadValue(r3_444 + 0x3c, h3c);
+                            arena_->ReadValue(r3_444 + 0x4c, dirty4c);
+                        }
+                        if (r1 != 0) {
+                            arena_->ReadValue(r1 + 0x14, r1_14);
+                            arena_->ReadValue(r1 + 0x98, r1_98);
+                            if (r1_14 != 0) arena_->ReadValue(r1_14 + 0x4c, r1_14_4c);
+                        }
+                        if (f240 != f244) {
+                            arena_->WriteValue(r6 + 0xf4, f240);
+                            if (r3_444 != 0 && (dirty4c & 0x1u) == 0) {
+                                arena_->WriteValue(r3_444 + 0x4c, static_cast<uint8_t>(dirty4c | 0x1u));
+                            }
+                            std::ostringstream oss;
+                            oss << "[HLE-DISPATCH] Tick #" << std::dec << tick_num
+                                << " cleared UIXRender sync gate [r6+0xf4] 0x" << std::hex
+                                << f244 << " -> 0x" << f240
+                                << " r3_444=0x" << r3_444
+                                << " sz=" << std::dec << w38 << "x" << h3c
+                                << " dirty4c=0x" << std::hex << static_cast<uint32_t>(dirty4c)
+                                << " r1_14=0x" << r1_14 << " r1_98=0x" << r1_98
+                                << " r1_14_4c=" << std::dec << r1_14_4c;
+                            Logger::Instance().Log(LogTag::THUNK, oss.str());
+                            std::fprintf(stderr, "  %s\n", oss.str().c_str());
+                        } else if (r1_14_4c > 0 && r3_444 != 0 && (dirty4c & 0x1u) == 0) {
+                            arena_->WriteValue(r3_444 + 0x4c, static_cast<uint8_t>(dirty4c | 0x1u));
+                            std::ostringstream oss;
+                            oss << "[HLE-DISPATCH] Tick #" << std::dec << tick_num
+                                << " marked r3_444 dirty (r1_14_4c=" << r1_14_4c << ")";
+                            Logger::Instance().Log(LogTag::THUNK, oss.str());
+                            std::fprintf(stderr, "  %s\n", oss.str().c_str());
+                        }
                     }
                 }
             }
-            if (tick_num <= 5 || tick_num == 20 || tick_num == 100) {
+            if (tick_num <= 5 || tick_num == 20 || tick_num == 100 || tick_num == 500 || tick_num == 1000) {
                 uint32_t r6 = 0, c7c = 0, c78 = 0, r3_444 = 0, r1 = 0, r1_vt9 = 0;
                 uint32_t f240 = 0, f244 = 0;
                 uint8_t f440 = 0, f442 = 0, fed = 0, r1_77 = 0;
