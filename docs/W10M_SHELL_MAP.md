@@ -1769,3 +1769,29 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - `StartHost.exe` now produces a full `1440x2559` non-zero presented frame (`nonzero_px=3684960`), but `UIXn.dll`'s `Visual+0x54..64` bounds are still `NaN` and the `1024x1024` `PS SRV0` atlas texture has `nz=0`. Next sprint should trace why `UIXn.dll` leaves `Visual+0x54..64` as `NaN` and what uploads tile/atlas pixels into the `1024x1024` `SRV0` texture so real Start screen tiles render.
+
+
+---
+
+## 67. Phase 5C.57–5C.58 — Root-Cause Fix for `UIXn.dll` `NaN` Bounds (`NtGdiGetCurrentDpiInfo`), `CopySubresourceRegion` (`SRV0 nz=1`), & Removal of `NaN` Fallback
+
+### 1. Root-Cause Investigation & Findings
+- **Empty `PS SRV0` (`1024x1024` Atlas) Root Cause**:
+  - `UIXRender.dll` maps the `32x32` staging texture (`0x7f810190`), writes 21 B of non-zero pixels, and calls `ID3D11DeviceContext::vtable[46]` (`CopySubresourceRegion`, `UIXRender.dll+0x3fdca`) to upload into `0x7f810170` (`1024x1024`). `D3D11Hle` only implemented `case 47:` (`CopyResource`), leaving `0x7f810170` zeroed.
+- **`UIXn.dll` `NaN`/`Inf` Visual Bounds & `VS CB0` Root Cause**:
+  - Traced `ICoreUI` `SetSize` messages (`0x7fc00000`) back through `UIXn.dll+0x74d6c` <- `+0x29fac` <- `+0x57812` <- `+0x57ff2` (`ViewItem+0xd8`) <- `+0x51b02` (`vdiv.f32 s28, s0, s16`) <- `+0x0e0d4` / `+0x0df94` (`SHCore!GetScaleFactorForMonitor`).
+  - `win32k.cpp` `NtGdiGetCurrentDpiInfo` only populated DPI bytes `+0..+7` (`96`) and left the `DEVICE_SCALE_FACTOR` slots (`+8..+31`) as `0`. `SHCore!GetScaleFactorForMonitor` returned `S_OK` with `*pScale = 0`, causing `UIXn.dll` to compute `scale = 0.0f / 100.0f = 0.0f` and divide every `Visual` coordinate by `0.0f` -> `NaN` (`0/0`) and `Inf` (`w/0`).
+- **Fixes Applied** ([win32k.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/win32k.cpp), [d3d11_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/d3d11_hle.cpp), [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp), [test_w10m_shell.cpp](file:///Users/kyro/Downloads/FFUBox/tests/test_w10m_shell.cpp)):
+  - Added [AGENTS.md](file:///Users/kyro/Downloads/FFUBox/AGENTS.md) and [scripts/check_shell.sh](file:///Users/kyro/Downloads/FFUBox/scripts/check_shell.sh) scorecard runner.
+  - Implemented `ID3D11DeviceContext::CopySubresourceRegion` (`case 46`) in `d3d11_hle.cpp` (`0x7f810170` atlas now `nonZero=yes`).
+  - Populated `NtGdiGetCurrentDpiInfo` scale factor slots (`+8..+31`) with `100` (`SCALE_100_PERCENT` -> `1.0f`) in `win32k.cpp`.
+  - Fixed newly unlocked `TileDataModelObj::vtable[15]` null-deref (`StartMenu.dll+0x5fd18`) by returning `E_NOTIMPL` (`0x80004001`) in `coreui_hle.cpp`.
+  - Updated `D3D11Hle::RasterizeDrawLocked` to project vertices with `g_matAccumulated` (`CB0[64..127]`, HLSL column-major `dp4`) and **removed the `NaN`-to-viewport fallback**.
+
+### 2. Results (`./scripts/check_shell.sh`)
+- `StartHost.exe`: `exit=0x0`, `faults=0`, `syscalls=12398`, `unimpl_nt=1`.
+- `D3D11Hle`: `Present=2`, `DrawIndexed=2`, `RTVs/SRVs=2/2`, `VS/PS=1/1`, **`finite_vb=yes`**, **`finite_cb0=yes`**, `nonzero_px=3684960`, `ppm=1440x2559`, `unique_rgb_colors=1`.
+- Visual tree (`Tick #500`): `tree_nodes=105`, `nonzero_4c=74`, `vtables={ +0x3e24:5, +0x2128:100 }` — all 105 nodes have finite real bounds (`1440x2560`, `53x15`, `16x16`).
+
+### 3. Next Blocker
+- `VB`, `VS CB0`, and all 105 `UIXRender` visuals are now finite and `PS SRV0` is populated, without any `NaN` fallback. Only the fullscreen background quad (`#104`) is currently textured/drawn (`unique_rgb_colors=1`); the remaining 4 `Sprite3d`s have `f6c=0` and `StartMenu.dll` still logs `startlayoutinitializationstatics.cpp(113) 0x80070002` (missing `LayoutModification.xml` / `TileCache_6_0_*.bin`) with minimal `TileDataModelObj` stubs. Next sprint should supply real tile properties/accent colors/bitmaps via `TileDataModel*` or `LayoutModification.xml` so `StartHost.exe` renders multi-colored Start tiles (`unique_rgb_colors >= 8`).

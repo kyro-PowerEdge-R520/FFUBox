@@ -479,53 +479,6 @@ void D3D11Hle::RasterizeDrawLocked(bool indexed, uint32_t count, uint32_t start,
         return std::isfinite(f) ? f : 0.0f;
     };
 
-    static uint32_t s_diag_log = 0;
-    if (++s_diag_log == 1 && indexed) {
-        std::ostringstream doss;
-        doss << "[HLE-GFX] DrawIdx#1 diag: vp=(" << vp_x << "," << vp_y << "," << vp_w << "," << vp_h << ")";
-        if (pipeline_.vs_cbs[0] != 0) {
-            auto cbit = buffers_.find(pipeline_.vs_cbs[0]);
-            if (cbit != buffers_.end()) {
-                doss << " CB0(" << cbit->second.data.size() << "B)=[";
-                const size_t nf = std::min<size_t>(32, cbit->second.data.size() / 4);
-                for (size_t i = 0; i < nf; ++i) {
-                    float f = 0.0f;
-                    std::memcpy(&f, cbit->second.data.data() + i * 4, 4);
-                    if (i) doss << ",";
-                    doss << f;
-                }
-                doss << "]";
-            }
-        }
-        doss << " VB(" << vb.size() << "B,stride=" << stride << ")=[";
-        for (uint32_t vi = 0; vi < 4 && vb_off + (vi + 1) * stride <= vb.size(); ++vi) {
-            const uint32_t b = vb_off + vi * stride;
-            float x = read_f32_raw(vb, b + pos_off);
-            float y = read_f32_raw(vb, b + pos_off + 4);
-            float z = read_f32_raw(vb, b + pos_off + 8);
-            uint32_t c = 0;
-            if (has_color && b + col_off + 4 <= vb.size()) std::memcpy(&c, vb.data() + b + col_off, 4);
-            float u = has_uv ? read_f32_raw(vb, b + uv_off) : 0.0f;
-            float v = has_uv ? read_f32_raw(vb, b + uv_off + 4) : 0.0f;
-            if (vi) doss << "; ";
-            doss << "v" << vi << "=(" << x << "," << y << "," << z << ",c=0x" << std::hex << c << std::dec << ",uv=" << u << "," << v << ")";
-        }
-        doss << "]";
-        if (pipeline_.ps_srvs[0] != 0) {
-            auto svit = views_.find(pipeline_.ps_srvs[0]);
-            if (svit != views_.end()) {
-                auto stit = textures_.find(svit->second.resource_va);
-                if (stit != textures_.end()) {
-                    doss << " SRV0=0x" << std::hex << svit->second.resource_va << std::dec
-                         << "(" << stit->second.width << "x" << stit->second.height
-                         << " nz=" << (stit->second.has_nonzero_data ? 1 : 0) << ")";
-                }
-            }
-        }
-        Logger::Instance().Log(LogTag::THUNK, doss.str());
-        std::fprintf(stderr, "  %s\n", doss.str().c_str());
-    }
-
     bool nan_pos_fallback = false;
     auto fetch_vert = [&](uint32_t i) -> SoftVert {
         uint32_t vi = start + i;

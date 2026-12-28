@@ -396,11 +396,13 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                             arena_->ReadValue(r1 + 0x98, r1_98);
                             if (r1_14 != 0) arena_->ReadValue(r1_14 + 0x4c, r1_14_4c);
                         }
+                        static uint32_t s_last_r1_14_4c = 0;
                         if (f240 != f244) {
                             arena_->WriteValue(r6 + 0xf4, f240);
                             if (r3_444 != 0 && (dirty4c & 0x1u) == 0) {
                                 arena_->WriteValue(r3_444 + 0x4c, static_cast<uint8_t>(dirty4c | 0x1u));
                             }
+                            s_last_r1_14_4c = r1_14_4c;
                             std::ostringstream oss;
                             oss << "[HLE-DISPATCH] Tick #" << std::dec << tick_num
                                 << " cleared UIXRender sync gate [r6+0xf4] 0x" << std::hex
@@ -412,8 +414,13 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                                 << " r1_14_4c=" << std::dec << r1_14_4c;
                             Logger::Instance().Log(LogTag::THUNK, oss.str());
                             std::fprintf(stderr, "  %s\n", oss.str().c_str());
-                        } else if (r1_14_4c > 0 && r3_444 != 0 && (dirty4c & 0x1u) == 0) {
+                        } else if (r1_14_4c > 0 && r3_444 != 0 &&
+                                   ((dirty4c & 0x1u) == 0 || r1_14_4c != s_last_r1_14_4c)) {
+                            s_last_r1_14_4c = r1_14_4c;
                             arena_->WriteValue(r3_444 + 0x4c, static_cast<uint8_t>(dirty4c | 0x1u));
+                            if ((f440 & 0x18u) != 0x18u) {
+                                arena_->WriteValue(r6 + 0x440, static_cast<uint8_t>(f440 | 0x18u));
+                            }
                             std::ostringstream oss;
                             oss << "[HLE-DISPATCH] Tick #" << std::dec << tick_num
                                 << " marked r3_444 dirty (r1_14_4c=" << r1_14_4c << ")";

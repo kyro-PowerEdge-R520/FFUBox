@@ -215,8 +215,8 @@ ProbeResult RunShellBinaryProbe(const std::string& label,
                 uint32_t sample = 0;
                 std::memcpy(&sample, bgra + center, 4);
                 cb_sample_bgra.store(sample, std::memory_order_release);
-                if (!cb_frame_dumped.exchange(true, std::memory_order_acq_rel)) {
-                    if (FILE* f = std::fopen("/tmp/ffubox_starthost_frame.ppm", "wb")) {
+                cb_frame_dumped.store(true, std::memory_order_release);
+                if (FILE* f = std::fopen("/tmp/ffubox_starthost_frame.ppm", "wb")) {
                         std::fprintf(f, "P6\n%u %u\n255\n", w, h);
                         std::vector<uint8_t> rgb(static_cast<size_t>(w) * 3u);
                         for (uint32_t y = 0; y < h; ++y) {
@@ -230,7 +230,6 @@ ProbeResult RunShellBinaryProbe(const std::string& label,
                         }
                         std::fclose(f);
                     }
-                }
             }
         });
     }
