@@ -1503,3 +1503,30 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - `TileDataModelSubObj::vtable[3]` now cleanly yields a `type=3` group `TileDataModelItem`, but its child enumerator (`TileDataModelItemEnum::vtable[3]`) still returns `S_FALSE` (0 child tiles), leaving `r1_14` at `76` `+0x2128` container visuals (`[r1_14+0x4c] == 0`). Next sprint should yield a child tile item from `TileDataModelItemEnum::vtable[3]` (with tile properties for `+0x84ac6`) and/or check `StartPage.uix` page activation so at least one renderable leaf visual (`+0x32f8`/`+0x3e24`/`+0x15920`/`+0x15a68`) attaches under `r1_14`.
+
+
+---
+
+## 57. Phase 5C.47 — `TileDataModelItemEnum::vtable[3]` Child Tile Yield (`TileDataModelChildItem`) & `TileDataModelEmptyEnum`
+
+### 1. Root-Cause Investigation & Findings
+- **Disassembly of `StartMenu.dll` Child-Tile Enumeration Sites**:
+  - `+0x82cf4` (`0x082cd4`): calls `vtable[10]` (`+0x28`) to obtain `TileDataModelItemEnum`, loops `enum->vtable[3]` (`+0xc`, `Next`), and passes each yielded item to `0x82f38` -> `0x82ea8`.
+  - `+0x82ea8` (`+0x82ec4..+0x82ef6`): calls `item->vtable[5]` (16-byte GUID/ID) and `item->vtable[6]` (`+0x84b14`, 4-byte `IStream_Read`) and checks `cmp r3, #3` at `+0x82ef4` for **both** group items and child items.
+  - `+0x84ac6`: calls `item->vtable[6]` (`+0x18`) and reads **1 byte** via `IStream_Read`.
+  - `+0xe1316` (`0x0e12ec`) & `+0xe1952` (`0x0e1930`): call `vtable[14]` (`+0x38`) and `vtable[10]` (`+0x28`) respectively to enumerate sub-items, passing each yielded item into `0xe4114` -> `0xe12ec` (requiring leaf child items to return an empty enumerator to prevent infinite recursion).
+- **Iteration 1 & 2 Fixes** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Added `"TileDataModelChildItem"` and `"TileDataModelEmptyEnum"` to `QueryInterface` (`slot == 0`).
+  - Updated `TileDataModelItemEnum::vtable[3]` to yield 1 `"TileDataModelChildItem"` per enumerator instance before returning `S_FALSE`.
+  - Handled `"TileDataModelChildItem"` in `vtable[5]` (distinct 16-byte ID `{2, 0, 0, 0}`), `vtable[6]` (`TileDataModelStream`), and `vtable[10]`/`vtable[14]` (returning `"TileDataModelEmptyEnum"` whose `vtable[3]` immediately returns `S_FALSE`).
+  - Iteration 1 returned `{1, 0, 0, 0}` from `TileDataModelChildItem::vtable[6]`, which `StartMenu.dll+0x82ef4` (`cmp r3, #3`) rejected and immediately released.
+  - Iteration 2 updated `TileDataModelChildItem::vtable[6]` to return `{3, 0, 0, 0}`: `TileDataModelChildItem` now passes `+0x82ed0` (`vtable[5]`), `+0x84b22` (`vtable[6]`, 4-byte type=3), `+0x84ac6` (`vtable[6]`, 1-byte bool), and `+0x82cf4` (`vtable[10]` -> `TileDataModelEmptyEnum` -> `S_FALSE`) cleanly with zero faults (`Handlers=10`, `modules=103`, `threads=14`).
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=2268`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `CPU LastError=<none>`, `syscalls=9809`, `unimpl_nt=1` (`NtGetNlsSectionPtr`), `win32k=11`, `modules=103`, `threads=14`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=10`, `Msgs enqueued/dispatched=2555/2535`, `vtable[28]=2681`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Present=2 (callback=2, 1440x2560, nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=4`, `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+
+### 3. Next Blocker
+- `TileDataModelChildItem` now passes all property/enumerator checks (`+0x82ed0`, `+0x84b22`, `+0x84ac6`, `+0x82cf4`), but `StartMenu.dll` still has not attached a renderable leaf visual (`ClearRTV=0`, `Draw=0`, `nonzero_px=0`). Next sprint should trace what `StartMenu.dll+0x82f6a` does with the instantiated child tile object (and its GUID `{...4278-4dc2-8f82-24ff6fc4c3d0}`) to see why no `UIXRender.dll` content visual (`+0x32f8`/`+0x3e24`/`+0x15920`/`+0x15a68`) is created.
