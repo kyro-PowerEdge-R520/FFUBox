@@ -1426,3 +1426,29 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - The D3D11 render pass (`UIXRender.dll+0x3f224`) is gated solely on `[r1_14+0x4c] > 0` (`UIXRender.dll+0x3f478`), where `r1_14 = [r1+0x14]` (`0x31a15f0`) is the root visual. Next sprint should trace what increments `[r1_14+0x4c]` (e.g., attaching StartHost's visual tree to the root visual on `tid=104`, or an unimplemented CoreUI/WinRT/StartMenu call preventing StartHost from building/committing its root visual children).
+
+
+---
+
+## 54. Phase 5C.44 — Root Visual `[r1_14+0x4c]` Subtree-Renderable Counter & 76-Node Scene Tree Walk
+
+### 1. Root-Cause Investigation & Findings
+- **Disassembly of `UIXRender.dll` Visual Tree & `[obj+0x4c]` Writers**:
+  - `UIXRender.dll+0x3fa2a` attaches `r1_14` (`[r5+0x14]`) via `+0x35a80`, placing `r1_14`'s class methods in `UIXRender.dll+0x35xxx`.
+  - Disassembly of `+0x35678`, `+0x35a58`, and `+0x35e50..+0x35ed0` established that `[visual+0x4c]` is **`m_cVisibleRenderables`** (subtree count of visible renderable/drawable visuals):
+    - `+0x35678` calls `this->vtable[7]()` (`[vtable+0x1c]`, `IsRenderable` / `HasContent`); if non-zero, it increments `[this+0x4c] += 1`.
+    - `+0x35e50..+0x35ed0` (reparenting) subtracts `[child+0x4c]` from old ancestors (`[node+0x18]` = `parent`) and adds `[child+0x4c]` to new ancestors.
+    - `+0x35a58(visual, bVisible)` propagates `±[visual+0x4c]` up the `[node+0x18]` parent chain.
+  - Disassembly of `+0x3c2a6..+0x3c320` and `+0x3f2b0..+0x3f35e` also confirmed that `+0x3f224` traverses `r1_14`'s subtree via `+0x2bab8` and only invokes `+0x2bde4` (D3D11 RTV/ClearRTV/Draw pass) when `[r1_98+0x910] > 0`, and `+0x3c2f0` only invokes `Present` (`+0x3b488`) when `[r6+0x440] & 2` is set.
+- **Iteration 1 & 2 Runtime Verification** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Iteration 1 confirmed that forcing `[r1_14+0x4c] = 1` and `dirty4c |= 1` at Tick #500 enters `+0x3f224` without faulting, but `+0x2bab8` still emits 0 render commands (`[r1_98+0x910] == 0`) because child visuals all have `[child+0x4c] == 0`.
+  - Iteration 2 replaced the force-write with a clean DFS walk of `r1_14`'s visual tree (`first_child=+0x1c`, `next_sibling=+0x24`) at Tick #500, revealing **`tree_nodes=76`, `nonzero_4c=0`** — `StartHost.exe` **has** populated a 76-node `UIXRender` container visual tree (`vt=UIXRender.dll+0x2128`) under `r1_14=0x31a15f0`, but zero leaf content visuals (`Sprite`/`Text`/`Image`/`ColorFill`, where `vtable[7]()` returns non-zero) are attached yet.
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=928`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `Watchdog timeout=yes`, `CPU LastError=<none>`, `syscalls=12743`, `unimpl_nt=1` (`NtGetNlsSectionPtr`), `win32k=11`, `modules=103`, `threads=13`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=10`, `Msgs enqueued/dispatched=18521/18521`, `vtable[28]=19640`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Present=2 (callback=2, 1440x2560, nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=4` (`1440x2560` backbuffer + two `1024x1024` SRV atlases + `32x32` upload texture `nonZero=yes (21 B)`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+
+### 3. Next Blocker
+- `r1_14` contains 76 `UIXRender.dll+0x2128` container visuals (`nonzero_4c=0`), and `StartHost.exe` logs 8× `startlayoutinitializationstatics.cpp(113) ReturnHr 80070002` (missing `LayoutModification.xml` / `TileCache_6_0_*.bin`) while `TileDataModelObj` stubs (`vtable[7]/[9]/[12]/[13]`) return empty tile data. Next sprint should inspect `StartMenu.dll` around `TileDataModelObj::vtable[9]/[12]/[13]` and `UIXRender.dll` leaf-visual creation to populate at least one live tile/background content visual (`[node+0x4c] > 0`) so `+0x3f224` emits the first `CreateRenderTargetView` / `ClearRTV` / `Draw*` / `nonzero_px > 0`.

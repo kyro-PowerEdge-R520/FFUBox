@@ -385,6 +385,43 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                                 << " marked r3_444 dirty (r1_14_4c=" << r1_14_4c << ")";
                             Logger::Instance().Log(LogTag::THUNK, oss.str());
                             std::fprintf(stderr, "  %s\n", oss.str().c_str());
+                        } else if (tick_num == 500 && r1_14 != 0 && r1_14_4c == 0 && r3_444 != 0) {
+                            // Phase 5C.44: walk r1_14's visual tree (first_child=+0x1c, next_sibling=+0x24)
+                            // to see whether StartHost populated child visuals with [node+0x4c]==0.
+                            uint32_t total_nodes = 0, nonzero_4c = 0;
+                            std::vector<uint32_t> stack;
+                            stack.push_back(r1_14);
+                            std::ostringstream sample;
+                            while (!stack.empty() && total_nodes < 256) {
+                                uint32_t n = stack.back();
+                                stack.pop_back();
+                                uint32_t vt = 0, fc = 0, ns = 0, f44 = 0, f4c = 0;
+                                arena_->ReadValue(n + 0x00, vt);
+                                arena_->ReadValue(n + 0x1c, fc);
+                                arena_->ReadValue(n + 0x24, ns);
+                                arena_->ReadValue(n + 0x44, f44);
+                                arena_->ReadValue(n + 0x4c, f4c);
+                                if (f4c != 0) ++nonzero_4c;
+                                if (total_nodes < 6) {
+                                    sample << " [#" << std::dec << total_nodes
+                                           << " 0x" << std::hex << n
+                                           << " vt=0x" << vt
+                                           << " fc=0x" << fc
+                                           << " ns=0x" << ns
+                                           << " f44=0x" << f44
+                                           << " f4c=" << std::dec << f4c << "]";
+                                }
+                                ++total_nodes;
+                                if (ns != 0) stack.push_back(ns);
+                                if (fc != 0) stack.push_back(fc);
+                            }
+                            std::ostringstream oss;
+                            oss << "[HLE-DISPATCH] Tick #500 r1_14=0x" << std::hex << r1_14
+                                << " tree_nodes=" << std::dec << total_nodes
+                                << " nonzero_4c=" << nonzero_4c
+                                << sample.str();
+                            Logger::Instance().Log(LogTag::THUNK, oss.str());
+                            std::fprintf(stderr, "  %s\n", oss.str().c_str());
                         }
                     }
                 }
