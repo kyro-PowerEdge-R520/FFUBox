@@ -399,7 +399,8 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                             while (!stack.empty() && total_nodes < 256) {
                                 uint32_t n = stack.back();
                                 stack.pop_back();
-                                uint32_t vt = 0, fc = 0, ns = 0, f44 = 0, f4c = 0, f50 = 0, f54 = 0;
+                                uint32_t vt = 0, fc = 0, ns = 0, f44 = 0, f4c = 0, f50 = 0, f6c = 0;
+                                float f54 = 0.0f, f58 = 0.0f, f5c = 0.0f, f60 = 0.0f, f64 = 0.0f;
                                 arena_->ReadValue(n + 0x00, vt);
                                 arena_->ReadValue(n + 0x1c, fc);
                                 arena_->ReadValue(n + 0x24, ns);
@@ -407,9 +408,14 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                                 arena_->ReadValue(n + 0x4c, f4c);
                                 arena_->ReadValue(n + 0x50, f50);
                                 arena_->ReadValue(n + 0x54, f54);
+                                arena_->ReadValue(n + 0x58, f58);
+                                arena_->ReadValue(n + 0x5c, f5c);
+                                arena_->ReadValue(n + 0x60, f60);
+                                arena_->ReadValue(n + 0x64, f64);
+                                arena_->ReadValue(n + 0x6c, f6c);
                                 ++vt_counts[vt];
                                 if (f4c != 0) ++nonzero_4c;
-                                if (vt != root_vt || total_nodes < 4) {
+                                if (vt != root_vt || total_nodes < 10) {
                                     sample << " [#" << std::dec << total_nodes
                                            << " 0x" << std::hex << n
                                            << " vt=+0x" << (vt >= uix_base ? (vt - uix_base) : vt)
@@ -417,8 +423,8 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                                            << " ns=0x" << ns
                                            << " f44=0x" << f44
                                            << " f4c=" << std::dec << f4c
-                                           << " f50=0x" << std::hex << f50
-                                           << " f54=0x" << f54 << "]";
+                                           << " f54..64=" << f54 << "," << f58 << "," << f5c << "," << f60 << "," << f64
+                                           << " f6c=0x" << std::hex << f6c << "]";
                                 }
                                 ++total_nodes;
                                 if (ns != 0) stack.push_back(ns);
@@ -973,6 +979,10 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             QueuedTask task4_fg = task4;
             task4_fg.buf_va = 2u; // event_type = 2 (foreground/un-occluded -> calls vtable[9], checks +0x11f)
             EnqueueTask(task4_fg);
+
+            QueuedTask task4_vis = task4;
+            task4_vis.buf_va = 5u; // event_type = 5 (visible -> calls vtable[12] -> UIXRender+0x43128)
+            EnqueueTask(task4_vis);
         }
         std::ostringstream oss;
         oss << "[HLE-COM]   -> CoreUIClientCreate::vtable[4] created CoreUIClientWindow=0x"

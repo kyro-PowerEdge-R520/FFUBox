@@ -1585,3 +1585,33 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - `TileDataModelChildItem` now runs cleanly without faulting, but `UIXn.dll+0x00ece8` (`RemoteSprite3d` creation) still has not attached any `Splash::Rendering::Sprite3d` (`+0x3e24`) under `r1_14` (`tree_nodes=76`, `nonzero_4c=0`). Next sprint should inspect what triggers `UIXn.dll+0x00ece8` (vtable `.rdata+0x13797c`) and whether `UIXn.dll` layout/paint or `StartMenu.dll` tile-property binding is gating `Sprite3d` attachment.
+
+
+---
+
+## 60. Phase 5C.50 — `UIXn.dll` `RemoteSprite3d` Call-Site Gates, `Visual` Bounds Inspection & `CoreUIClientWindow` Visibility Event
+
+### 1. Root-Cause Investigation & Findings
+- **`UIXn.dll` `RemoteSprite3d` (`0x00490395`) Call-Site & Gate Mapping**:
+  - Identified vtable `+0x137938` (stored at `+0x191dc`):
+    - Slot 15 (`+0x3c`, `+0x00eb48`): `OnSize(w, h)` — returns early if `w == 0 || h == 0`, otherwise sets `[this+0x72] = 1`.
+    - Slot 17 (`+0x44`, `+0x00ece8`, wrapper `+0x00eccc` gated on `[r2+0x2d] == 0`): unconditionally calls `+0x00edf4` -> `+0x00ed30` -> `+0x44b50` & `+0x459e0` -> `+0x00bb38` -> `+0x096ce8` -> `+0x0f3bd0` (`0` -> `+0x0f3a20` `RemoteSprite3d`, `1` -> `+0x0f3b18`), then `+0x00ed08(this, 1)`.
+  - Mapped hot per-element `RemoteSprite3d` creators:
+    - `+0x44c9c` (`ColorFill::UpdateVisual`): checks `[r5 + 0x57]` (alpha byte != 0) before calling `+0x458fc` (`RemoteVisual` + `+0x45968` -> `+0x459e0` -> `RemoteSprite3d`, attached via `+0x79bc4`).
+    - `+0x44d08` (`Graphic::UpdateVisual`): checks `[r5 + 0xf0]` (`RemoteVisual* != 0`) before calling `+0x44a3c` (`+0x44b00` -> `+0x44b50` -> `RemoteSprite3d`, attached via `+0x79bc4`).
+- **`UIXRender.dll` `Visual` (`+0x2128`) Tree Inspection**:
+  - Disassembled `Splash::Rendering::Visual` ctor (`+0x3a4d4`, size `0x70`): initializes 5 floats at `+0x54..+0x64` to `NaN` (`0x7fc00000`). `Visual::vtable[7]` (`+0x52d51`) returns `0` (pure transform container), whereas `Sprite3d::vtable[7]` (`+0x5973d`) increments `[r1_14+0x4c]`.
+  - Expanded Tick #500 walk in [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp) to log `f54..f64` and `f6c` for the first 10 nodes under `r1_14` (`0x31a15f0`): all 76 nodes are `+0x2128` (`Visual`) with `f4c=0`, and nodes `#0..#9` have `f54..64 = 0,0,0,nan,nan` (or `nan,nan,0,nan,nan`) and `f6c=0x20020e4`.
+- **`CoreUIClientWindow` Visibility Event (`event_type = 5`)**:
+  - Disassembled `UIXRender.dll+0x410fc`: handles `event_type`s `1` (unsuspend), `2` (foreground), `5` (visible -> `vtable[12]` -> `+0x43128`), `7` (hwnd -> `vtable[10]` -> `+0x42fc4`), and `8` (size -> `vtable[11]` -> `+0x42e74`).
+  - Enqueued `event_type = 5` (visible) alongside `1, 8, 2` in `CoreUIClientCreate::vtable[4]` in [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp).
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=933`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=12618`, `unimpl_nt=1` (`NtGetNlsSectionPtr`), `win32k=11`, `modules=103`, `threads=14`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=10`, `Msgs enqueued/dispatched=18522/18522`, `vtable[28]=19627`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Present=2 (callback=2, 1440x2560, nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=4` (`0x7f810190` 32x32 `nonZero=yes (21 B)`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+- Visual tree: `r1_14=0x31a15f0`, `tree_nodes=76`, `nonzero_4c=0`, `vtables={ +0x2128:76 }`.
+
+### 3. Next Blocker
+- `UIXRender.dll` already has `sz=1440x2560` and all `CoreUIClientWindow` events (`1, 8, 2, 5`), yet `UIXn.dll` still attaches 0 `RemoteSprite3d` (`+0x3e24`) nodes (`nonzero_4c=0`). Next sprint should instrument/check whether `UIXn.dll+0x00ece8` (`vt +0x137938` slot 17) and `+0x44c9c`/`+0x44d08` are reached at runtime and why `StartHost.exe`'s 11 `startuiwinrthelpers.dll!03B68C61` `0x80070002` (`ERROR_FILE_NOT_FOUND`) layout-init failures or `UIXn` stage activation prevent paintable `ColorFill`/`Graphic` elements from populating.
