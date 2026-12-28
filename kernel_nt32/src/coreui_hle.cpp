@@ -421,9 +421,20 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                             if ((f440 & 0x18u) != 0x18u) {
                                 arena_->WriteValue(r6 + 0x440, static_cast<uint8_t>(f440 | 0x18u));
                             }
+                            uint32_t f434_ptr = 0;
+                            uint8_t f442_val = 0, f434_58_val = 0;
+                            arena_->ReadValue(r6 + 0x442, f442_val);
+                            arena_->ReadValue(r6 + 0x434, f434_ptr);
+                            if (f442_val == 0 && f434_ptr != 0) {
+                                arena_->ReadValue(f434_ptr + 0x58, f434_58_val);
+                                if (f434_58_val != 0) {
+                                    arena_->WriteValue(f434_ptr + 0x58, static_cast<uint8_t>(0));
+                                }
+                            }
                             std::ostringstream oss;
                             oss << "[HLE-DISPATCH] Tick #" << std::dec << tick_num
-                                << " marked r3_444 dirty (r1_14_4c=" << r1_14_4c << ")";
+                                << " marked r3_444 dirty (r1_14_4c=" << r1_14_4c
+                                << " f434_58=" << static_cast<uint32_t>(f434_58_val) << "->0)";
                             Logger::Instance().Log(LogTag::THUNK, oss.str());
                             std::fprintf(stderr, "  %s\n", oss.str().c_str());
                         } else if (tick_num == 500 && r1_14 != 0 && r3_444 != 0) {
@@ -559,10 +570,10 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                     }
                 }
             }
-            if (tick_num <= 5 || tick_num == 20 || tick_num == 100 || tick_num == 500 || tick_num == 1000) {
-                uint32_t r6 = 0, c7c = 0, c78 = 0, r3_444 = 0, r1 = 0, r1_vt9 = 0;
+            if (tick_num <= 5 || tick_num == 20 || tick_num == 21 || tick_num == 100 || tick_num == 135 || tick_num == 500 || tick_num == 1000) {
+                uint32_t r6 = 0, c7c = 0, c78 = 0, r3_444 = 0, r1 = 0, r1_vt9 = 0, f434 = 0;
                 uint32_t f240 = 0, f244 = 0;
-                uint8_t f440 = 0, f442 = 0, fed = 0, r1_77 = 0;
+                uint8_t f440 = 0, f442 = 0, fed = 0, r1_77 = 0, r1_11b = 0, f434_58 = 0, dirty4c = 0;
                 arena_->ReadValue(tick_ctx + 148, r6);
                 if (r6 != 0) {
                     arena_->ReadValue(r6 + 0x7c, c7c);
@@ -572,10 +583,16 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                     arena_->ReadValue(r6 + 0xed, fed);
                     arena_->ReadValue(r6 + 0xf0, f240);
                     arena_->ReadValue(r6 + 0xf4, f244);
+                    arena_->ReadValue(r6 + 0x434, f434);
+                    if (f434 != 0) arena_->ReadValue(f434 + 0x58, f434_58);
                     if (c78 != 0) arena_->ReadValue(c78, r3_444);
-                    if (r3_444 != 0) arena_->ReadValue(r3_444 + 4, r1);
+                    if (r3_444 != 0) {
+                        arena_->ReadValue(r3_444 + 4, r1);
+                        arena_->ReadValue(r3_444 + 0x4c, dirty4c);
+                    }
                     if (r1 != 0) {
                         arena_->ReadValue(r1 + 0x77, r1_77);
+                        arena_->ReadValue(r1 + 0x11b, r1_11b);
                         uint32_t vt = 0;
                         arena_->ReadValue(r1, vt);
                         if (vt != 0) arena_->ReadValue(vt + 0x24, r1_vt9);
@@ -592,6 +609,9 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                     << " fed=" << static_cast<uint32_t>(fed)
                     << " f240/244=0x" << f240 << "/0x" << f244
                     << " r1=0x" << r1 << " r1_77=0x" << static_cast<uint32_t>(r1_77)
+                    << " r1_11b=" << static_cast<uint32_t>(r1_11b)
+                    << " f434_58=" << static_cast<uint32_t>(f434_58)
+                    << " d4c=0x" << static_cast<uint32_t>(dirty4c)
                     << " vt9=" << kernel_->SymbolizeAddress(r1_vt9);
                 Logger::Instance().Log(LogTag::THUNK, oss.str());
                 std::fprintf(stderr, "  %s\n", oss.str().c_str());
