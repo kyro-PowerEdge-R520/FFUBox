@@ -419,7 +419,7 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                                 << " marked r3_444 dirty (r1_14_4c=" << r1_14_4c << ")";
                             Logger::Instance().Log(LogTag::THUNK, oss.str());
                             std::fprintf(stderr, "  %s\n", oss.str().c_str());
-                        } else if (tick_num == 500 && r1_14 != 0 && r1_14_4c == 0 && r3_444 != 0) {
+                        } else if (tick_num == 500 && r1_14 != 0 && r3_444 != 0) {
                             // Phase 5C.45: walk r1_14's visual tree (first_child=+0x1c, next_sibling=+0x24)
                             // and tally distinct vtables + key fields across all nodes.
                             uint32_t total_nodes = 0, nonzero_4c = 0;

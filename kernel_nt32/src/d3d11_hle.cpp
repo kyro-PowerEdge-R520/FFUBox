@@ -468,6 +468,53 @@ void D3D11Hle::RasterizeDrawLocked(bool indexed, uint32_t count, uint32_t start,
         return std::isfinite(f) ? f : 0.0f;
     };
 
+    static uint32_t s_diag_log = 0;
+    if (++s_diag_log == 1 && indexed) {
+        std::ostringstream doss;
+        doss << "[HLE-GFX] DrawIdx#1 diag: vp=(" << vp_x << "," << vp_y << "," << vp_w << "," << vp_h << ")";
+        if (pipeline_.vs_cbs[0] != 0) {
+            auto cbit = buffers_.find(pipeline_.vs_cbs[0]);
+            if (cbit != buffers_.end()) {
+                doss << " CB0(" << cbit->second.data.size() << "B)=[";
+                const size_t nf = std::min<size_t>(32, cbit->second.data.size() / 4);
+                for (size_t i = 0; i < nf; ++i) {
+                    float f = 0.0f;
+                    std::memcpy(&f, cbit->second.data.data() + i * 4, 4);
+                    if (i) doss << ",";
+                    doss << f;
+                }
+                doss << "]";
+            }
+        }
+        doss << " VB(" << vb.size() << "B,stride=" << stride << ")=[";
+        for (uint32_t vi = 0; vi < 4 && vb_off + (vi + 1) * stride <= vb.size(); ++vi) {
+            const uint32_t b = vb_off + vi * stride;
+            float x = read_f32_raw(vb, b + pos_off);
+            float y = read_f32_raw(vb, b + pos_off + 4);
+            float z = read_f32_raw(vb, b + pos_off + 8);
+            uint32_t c = 0;
+            if (has_color && b + col_off + 4 <= vb.size()) std::memcpy(&c, vb.data() + b + col_off, 4);
+            float u = has_uv ? read_f32_raw(vb, b + uv_off) : 0.0f;
+            float v = has_uv ? read_f32_raw(vb, b + uv_off + 4) : 0.0f;
+            if (vi) doss << "; ";
+            doss << "v" << vi << "=(" << x << "," << y << "," << z << ",c=0x" << std::hex << c << std::dec << ",uv=" << u << "," << v << ")";
+        }
+        doss << "]";
+        if (pipeline_.ps_srvs[0] != 0) {
+            auto svit = views_.find(pipeline_.ps_srvs[0]);
+            if (svit != views_.end()) {
+                auto stit = textures_.find(svit->second.resource_va);
+                if (stit != textures_.end()) {
+                    doss << " SRV0=0x" << std::hex << svit->second.resource_va << std::dec
+                         << "(" << stit->second.width << "x" << stit->second.height
+                         << " nz=" << (stit->second.has_nonzero_data ? 1 : 0) << ")";
+                }
+            }
+        }
+        Logger::Instance().Log(LogTag::THUNK, doss.str());
+        std::fprintf(stderr, "  %s\n", doss.str().c_str());
+    }
+
     bool nan_pos_fallback = false;
     auto fetch_vert = [&](uint32_t i) -> SoftVert {
         uint32_t vi = start + i;
@@ -1686,6 +1733,63 @@ void D3D11Hle::HandleContextSlot(GuestAddr this_va, uint32_t slot, ThunkCallCont
                 ScissorRect rc;
                 tc.Arena().Read(a2 + i * sizeof(ScissorRect), &rc, sizeof(ScissorRect));
                 pipeline_.scissors.push_back(rc);
+            }
+            return;
+        }
+        case 46: { // CopySubresourceRegion(pDst, DstSubres, DstX, DstY, DstZ, pSrc, SrcSubres, pSrcBox)
+            const GuestAddr dst_va = a1;
+            const uint32_t dst_x = a3;
+            const uint32_t dst_y = tc.ReadArgU32(4);
+            const GuestAddr src_va = tc.ReadArgU32(6);
+            const GuestAddr p_src_box = tc.ReadArgU32(8);
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto st = textures_.find(src_va);
+            auto dt = textures_.find(dst_va);
+            if (st != textures_.end() && dt != textures_.end() &&
+                !st->second.pixels.empty() && !dt->second.pixels.empty()) {
+                uint32_t sx0 = 0, sy0 = 0;
+                uint32_t sx1 = st->second.width, sy1 = st->second.height;
+                if (p_src_box != 0) {
+                    uint32_t box[6]{};
+                    tc.Arena().Read(p_src_box, box, sizeof(box));
+                    sx0 = std::min(box[0], st->second.width);
+                    sy0 = std::min(box[1], st->second.height);
+                    sx1 = std::min(box[3], st->second.width);
+                    sy1 = std::min(box[4], st->second.height);
+                }
+                const uint32_t bpp = BytesPerPixel(dt->second.format);
+                const uint32_t copy_w = (sx1 > sx0) ? std::min(sx1 - sx0, (dst_x < dt->second.width) ? (dt->second.width - dst_x) : 0u) : 0u;
+                const uint32_t copy_h = (sy1 > sy0) ? std::min(sy1 - sy0, (dst_y < dt->second.height) ? (dt->second.height - dst_y) : 0u) : 0u;
+                const size_t src_pitch = static_cast<size_t>(st->second.width) * bpp;
+                const size_t dst_pitch = static_cast<size_t>(dt->second.width) * bpp;
+                for (uint32_t row = 0; row < copy_h; ++row) {
+                    const size_t src_off = static_cast<size_t>(sy0 + row) * src_pitch + static_cast<size_t>(sx0) * bpp;
+                    const size_t dst_off = static_cast<size_t>(dst_y + row) * dst_pitch + static_cast<size_t>(dst_x) * bpp;
+                    const size_t row_bytes = static_cast<size_t>(copy_w) * bpp;
+                    if (src_off + row_bytes <= st->second.pixels.size() &&
+                        dst_off + row_bytes <= dt->second.pixels.size()) {
+                        std::memcpy(dt->second.pixels.data() + dst_off, st->second.pixels.data() + src_off, row_bytes);
+                    }
+                }
+                CountNonZero(dt->second.pixels, dt->second.has_nonzero_data, dt->second.nonzero_bytes);
+                return;
+            }
+            auto sb = buffers_.find(src_va);
+            auto db = buffers_.find(dst_va);
+            if (sb != buffers_.end() && db != buffers_.end()) {
+                uint32_t sx0 = 0, sx1 = static_cast<uint32_t>(sb->second.data.size());
+                if (p_src_box != 0) {
+                    uint32_t box[6]{};
+                    tc.Arena().Read(p_src_box, box, sizeof(box));
+                    sx0 = std::min<uint32_t>(box[0], static_cast<uint32_t>(sb->second.data.size()));
+                    sx1 = std::min<uint32_t>(box[3], static_cast<uint32_t>(sb->second.data.size()));
+                }
+                if (sx1 > sx0 && dst_x < db->second.data.size()) {
+                    const size_t n = std::min<size_t>(sx1 - sx0, db->second.data.size() - dst_x);
+                    std::memcpy(db->second.data.data() + dst_x, sb->second.data.data() + sx0, n);
+                    uint32_t nz = 0;
+                    CountNonZero(db->second.data, db->second.has_nonzero_data, nz);
+                }
             }
             return;
         }
