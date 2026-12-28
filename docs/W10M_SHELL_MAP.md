@@ -1694,3 +1694,28 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - `StartHost.exe` now cleanly survives `OnNavigatedTo` and the `1440x2559 -> 1440x2560` size transition without faulting, and clears `f44` bit 28 on all 76 `Visual` nodes, but `f54..64` bounds remain `0,0,0,nan,nan` and `nonzero_4c=0` (`ClearRTV=0`, `Draw=0`). Next sprint should trace why `UIXn.dll` leaves `Visual` bounds un-computed (`nan`) and `RemoteSprite3d` (`+0x3e24`) unattached after `f44` bit 28 clears.
+
+
+---
+
+## 64. Phase 5C.54 — `UIXn.dll` `OnSize` (`+0x00eb48`) / `f44` Bit 28 Trace & `AppChrome::vtable[33]` Active/Visible HLE
+
+### 1. Root-Cause Investigation & Findings
+- **Verified `UIXn.dll` Post-`AppChrome::vtable[30](0)` Execution**:
+  - Disassembled `UIXn.dll+0x00eb48` (`OnSize(w, h)`) and `+0x00eccc` / `+0x00ece8` (`LoadHandler` / `RemoteSprite3d` creator):
+    - `+0x00eb48` checks `w != 0 && h != 0`, sets `[this+0x72] = 1`, checks `[this+0x71] == 0`, and calls `+0x00eb80` (which clears `Visual+0x44` bit 28 `0x10000000` across all 76 nodes: `0xf1018007 -> 0xe1018007`, children `0x71008001 -> 0x61008001`).
+    - After `AppChrome::vtable[30](0)` re-delivers `(8, 5, 2)`, `UIXn.dll+0x5b988` runs 7 times (`ctx=0x40009002`/`0x40009402`/`0x40009802`) and `StartMenu.dll` runs `GridLayout` (writing `TileColumnSize` to `HKLM\Software\Microsoft\Shell\Start`).
+    - All 3,459 `CoreUiHle` messages are dispatched (`Msgs enqueued=3459`, `Msgs dispatched=3459`).
+- **`AppChrome::vtable[33]` (`UIXMobile.dll+0x32420`)**:
+  - Disassembled `UIXMobile.dll+0x323fc..+0x32434`: calls `AppChrome::vtable[33](this, &out_bool)` and returns `out_bool`. Previously our fake `AppChrome` left `*a1 = 0` (`false`).
+  - Updated `AppChrome::vtable[33]` in [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp) to write `uint8_t{1}` to `a1`.
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=1074`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=12892`, `unimpl_nt=1` (`NtGetNlsSectionPtr`), `win32k=11`, `modules=100`, `threads=14`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=10`, `Msgs enqueued/dispatched=3459/3459`, `vtable[28]=4702`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Present=2 (callback=2, 1440x2560, nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=4` (`0x7f810190` 32x32 `nonZero=yes (21 B)`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+- Visual tree (`Tick #500`): `r1_14=0x31a15f0`, `tree_nodes=76`, `nonzero_4c=0`, `vtables={ +0x2128:76 }`, `f44=0xe1018007`, `f54..64=0,0,0,nan,nan`.
+
+### 3. Next Blocker
+- `UIXn.dll+0x00eb48` (`OnSize`) ran and cleared `f44` bit 28, but `UIXn.dll+0x00eccc` -> `+0x00ece8` (`RemoteSprite3d` creation, gated on `[r2+0x2d] == 0`) and `UIXn.dll` layout pass (computing non-NaN `Visual+0x54..0x64` bounds) still have not triggered. Next sprint should trace the vtable/callback that invokes `UIXn.dll+0x00eccc` and what sets `Visual+0x54..0x64` bounds in `UIXn.dll` / `UIXRender.dll`.

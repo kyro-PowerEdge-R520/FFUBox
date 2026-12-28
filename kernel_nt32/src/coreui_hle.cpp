@@ -1079,6 +1079,10 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
                 Logger::Instance().Log(LogTag::THUNK, oss.str());
                 std::fprintf(stderr, "  %s\n", oss.str().c_str());
             }
+        } else if (slot == 33 && a1 != 0) {
+            // AppChrome::vtable[33](this, bool* pOut) (called from UIXMobile.dll+0x32420):
+            // Report active/visible=1 instead of 0.
+            tc.Arena().WriteValue(a1, uint8_t{1});
         }
         tc.SetReturnU32(S_OK);
         return;
