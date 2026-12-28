@@ -1668,3 +1668,29 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - Inspect `StartMenu.dll+0x54e56` / `StartMenu.dll+0x56871` to see which COM/WinRT/AppChrome out-pointer is `NULL` (`R0=0x0`) after `OnNavigatedTo` + window size transition, so `StartHost.exe` completes layout and attaches `Sprite3d` (`+0x3e24`, `[r1_14+0x4c] > 0`).
+
+
+---
+
+## 63. Phase 5C.53 — Fix `StartMenu.dll+0x54e56` NULL-Dereference by Deferring `CoreUIClientWindow` Size Transition to `AppChrome::vtable[30](0)`
+
+### 1. Root-Cause Investigation & Findings
+- **Disassembled `StartMenu.dll+0x54e1c..+0x54ef8`** (`src\media\shell\product\start\ui\gridlayout.cpp`, lines 95 & 99):
+  - `+0x54e3e` checks optional `[r5, #0x64]` (calls `vtable[33]` at `+0x84` if non-null), then `+0x54e56` unconditionally loads `[r5, #0x60]` and calls `vtable[33]` (`+0x84`) at `+0x54e60` (`Final LR = StartMenu.dll+0x54e62`, `Final PC = 0x0`).
+  - `[r5, #0x60]` is initialized in `GridLayout::Initialize` (`StartMenu.dll+0x7c31e` -> `bl #0x88540`).
+- **Root Cause**:
+  - In Phase 5C.52, `AppChrome::vtable[25]` enqueued both `cb_fn3` (`UIXMobile.dll+0x162c4`, `OnNavigatedTo`) on `owner_coreui` (`0x7fb21000`) AND `CoreUIClientWindow` events `(8, 5, 2)` on `cw_coreui` (`0x7fb22400`).
+  - Because `0x7fb22400` (render thread) ran `CoreUIClientWindow` event `8` (`1440x2559 -> 1440x2560`) *before* `0x7fb21000` finished `OnNavigatedTo`, `UIXRender` posted `SpPostEngineMessage(type=0xf)` to `UIXn.dll`, triggering `StartMenu.dll`'s `GridLayout` (`+0x54e1c`) while `[r5, #0x60]` was still `NULL`.
+- **Fixes Applied** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Enforced a minimum of 64 vtable slots in `CoreUiHle::MakeFakeComObject` (within the existing `0x300`-byte vtable slab) to prevent out-of-bounds slot calls on 32-slot fake COM objects.
+  - Moved `CoreUIClientWindow` `(8, 5, 2)` re-delivery from `AppChrome::vtable[25]` to `AppChrome::vtable[30](0)` (`UIXMobile.dll+0x158d0`, end of `OnNavigatedTo`).
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=931`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `Watchdog timeout=yes (15s)`, `CPU LastError=<none>`, `syscalls=13282`, `unimpl_nt=1`, `win32k=11`, `modules=100`, `threads=14`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=10`, `Msgs enqueued=3459`, `vtable[28]=4552`.
+- `D3D11Hle`: `Present=2 (callback=2, 1440x2560, nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=4`, `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+- Visual tree (`Tick #500`): `r1_14=0x31715f0`, `tree_nodes=76`, `nonzero_4c=0`, `vtables={ +0x2128:76 }`; `AppChrome::vtable[30](0)` re-delivery cleared bit 28 (`0x10000000`) on `f44` across all 76 nodes (`0xf1018007 -> 0xe1018007`, children `0x71008001 -> 0x61008001`).
+
+### 3. Next Blocker
+- `StartHost.exe` now cleanly survives `OnNavigatedTo` and the `1440x2559 -> 1440x2560` size transition without faulting, and clears `f44` bit 28 on all 76 `Visual` nodes, but `f54..64` bounds remain `0,0,0,nan,nan` and `nonzero_4c=0` (`ClearRTV=0`, `Draw=0`). Next sprint should trace why `UIXn.dll` leaves `Visual` bounds un-computed (`nan`) and `RemoteSprite3d` (`+0x3e24`) unattached after `f44` bit 28 clears.

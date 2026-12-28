@@ -1018,10 +1018,8 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         } else if (slot == 25) {
             // AppChrome::vtable[25] (called from UIXMobile.dll+0x156b8 inside OnNavigatingTo):
             // In real AppChromeAPI.dll this forwards to CoreUIPageClient::vtable[6] (NavigatingToReady).
-            // Enqueue any pending page_clients_ cb_fn3 (OnNavigatedTo) and re-deliver
-            // CoreUIClientWindow events (8, 5, 2) with the 1440x2559 -> 1440x2560 size transition.
+            // Enqueue any pending page_clients_ cb_fn3 (OnNavigatedTo).
             GuestAddr listener = 0, cb_fn3 = 0, owner_coreui = 0;
-            GuestAddr cw_coreui = 0, cw_cb_obj = 0, cw_cb_fn4 = 0;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 for (auto& kv : page_clients_) {
@@ -1032,13 +1030,6 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
                         kv.second.cb_fn3 = 0;
                         break;
                     }
-                }
-                if (!client_window_visible_redelivered_ &&
-                    client_window_coreui_ != 0 && client_window_cb_obj_ != 0 && client_window_cb_fn4_ != 0) {
-                    client_window_visible_redelivered_ = true;
-                    cw_coreui = client_window_coreui_;
-                    cw_cb_obj = client_window_cb_obj_;
-                    cw_cb_fn4 = client_window_cb_fn4_;
                 }
             }
             if (listener != 0 && cb_fn3 != 0 && owner_coreui != 0) {
@@ -1056,6 +1047,21 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
                 Logger::Instance().Log(LogTag::THUNK, oss.str());
                 std::fprintf(stderr, "  %s\n", oss.str().c_str());
             }
+        } else if (slot == 30 && a1 == 0) {
+            // AppChrome::vtable[30](0) (called from UIXMobile.dll+0x158d0 at the end of OnNavigatedTo):
+            // Re-deliver CoreUIClientWindow events (8, 5, 2) with the 1440x2559 -> 1440x2560 size transition
+            // AFTER OnNavigatedTo has finished initializing the page.
+            GuestAddr cw_coreui = 0, cw_cb_obj = 0, cw_cb_fn4 = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!client_window_visible_redelivered_ &&
+                    client_window_coreui_ != 0 && client_window_cb_obj_ != 0 && client_window_cb_fn4_ != 0) {
+                    client_window_visible_redelivered_ = true;
+                    cw_coreui = client_window_coreui_;
+                    cw_cb_obj = client_window_cb_obj_;
+                    cw_cb_fn4 = client_window_cb_fn4_;
+                }
+            }
             if (cw_coreui != 0) {
                 QueuedTask t;
                 t.target_coreui = cw_coreui;
@@ -1068,7 +1074,7 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
                     EnqueueTask(t);
                 }
                 std::ostringstream oss;
-                oss << "[HLE-COM]   -> AppChrome::vtable[25] re-delivered CoreUIClientWindow events (8,5,2) to cb_obj=0x"
+                oss << "[HLE-COM]   -> AppChrome::vtable[30](0) re-delivered CoreUIClientWindow events (8,5,2) to cb_obj=0x"
                     << std::hex << cw_cb_obj << " on coreui=0x" << cw_coreui;
                 Logger::Instance().Log(LogTag::THUNK, oss.str());
                 std::fprintf(stderr, "  %s\n", oss.str().c_str());
@@ -2198,6 +2204,9 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
 }
 
 GuestAddr CoreUiHle::MakeFakeComObject(const char* tag, uint32_t num_slots) {
+    if (num_slots < 64u) {
+        num_slots = 64u;
+    }
     GuestAddr obj_va = 0;
     GuestAddr vtbl_va = 0;
     {
