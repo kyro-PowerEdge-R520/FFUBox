@@ -963,6 +963,12 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             EnqueueTask(task);
         }
         if (owner_coreui != 0 && cb_fn4 != 0) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                client_window_coreui_ = owner_coreui;
+                client_window_cb_obj_ = a1;
+                client_window_cb_fn4_ = cb_fn4;
+            }
             QueuedTask task4;
             task4.target_coreui = owner_coreui;
             task4.target_handler_id = 0;
@@ -1050,9 +1056,16 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             return;
         }
         if (slot == 12) {
-            // GetVisible(this, &out_visible)
+            // GetVisible(this, &out_visible):
+            // Return 0 during initial CWindow creation (before UIXn connects [CWindow+0x9c/0xa0]),
+            // then 1 when re-delivered after CoreUIPageClient::vtable[6] so UIXRender+0x43128
+            // sees 0->1 transition and posts engine message 0xe (ShowHandler) to UIXn.
+            uint8_t vis = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                vis = client_window_visible_redelivered_ ? 1 : 0;
+            }
             if (a1 != 0) {
-                const uint8_t vis = 1;
                 tc.Arena().WriteDirect(a1, &vis, 1);
             }
             tc.SetReturnU32(S_OK);
@@ -1147,6 +1160,36 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
                 std::ostringstream oss;
                 oss << "[HLE-COM]   -> CoreUIPageClient::vtable[6] enqueued cb_fn3="
                     << kernel_->SymbolizeAddress(cb_fn3 & ~1u) << " listener=0x" << std::hex << listener;
+                Logger::Instance().Log(LogTag::THUNK, oss.str());
+                std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            }
+            // Phase 5C.51: Re-deliver CoreUIClientWindow size(8), visible(5), fg(2) now that
+            // UIXn has attached its RemoteForm to UIXRender's CWindow (+0x9c/+0xa0).
+            GuestAddr cw_coreui = 0, cw_cb_obj = 0, cw_cb_fn4 = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!client_window_visible_redelivered_ &&
+                    client_window_coreui_ != 0 && client_window_cb_obj_ != 0 && client_window_cb_fn4_ != 0) {
+                    client_window_visible_redelivered_ = true;
+                    cw_coreui = client_window_coreui_;
+                    cw_cb_obj = client_window_cb_obj_;
+                    cw_cb_fn4 = client_window_cb_fn4_;
+                }
+            }
+            if (cw_coreui != 0) {
+                QueuedTask t;
+                t.target_coreui = cw_coreui;
+                t.target_handler_id = 0;
+                t.callback_fn = cw_cb_fn4 & ~1u;
+                t.callback_ctx = cw_cb_obj;
+                t.msg_size = 0;
+                for (uint32_t ev : {8u, 5u, 2u}) {
+                    t.buf_va = ev;
+                    EnqueueTask(t);
+                }
+                std::ostringstream oss;
+                oss << "[HLE-COM]   -> Re-delivered CoreUIClientWindow events (8,5,2) to cb_obj=0x"
+                    << std::hex << cw_cb_obj << " on coreui=0x" << cw_coreui;
                 Logger::Instance().Log(LogTag::THUNK, oss.str());
                 std::fprintf(stderr, "  %s\n", oss.str().c_str());
             }

@@ -164,6 +164,10 @@ private:
     std::unordered_map<GuestAddr, StreamState> streams_;
     std::unordered_map<std::string, uint32_t> slot_log_counts_;
     GuestAddr start_menu_model_va_{0};
+    GuestAddr client_window_coreui_{0};
+    GuestAddr client_window_cb_obj_{0};
+    GuestAddr client_window_cb_fn4_{0};
+    bool client_window_visible_redelivered_{false};
 };
 
 } // namespace ffubox::nt32

@@ -1615,3 +1615,32 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - `UIXRender.dll` already has `sz=1440x2560` and all `CoreUIClientWindow` events (`1, 8, 2, 5`), yet `UIXn.dll` still attaches 0 `RemoteSprite3d` (`+0x3e24`) nodes (`nonzero_4c=0`). Next sprint should instrument/check whether `UIXn.dll+0x00ece8` (`vt +0x137938` slot 17) and `+0x44c9c`/`+0x44d08` are reached at runtime and why `StartHost.exe`'s 11 `startuiwinrthelpers.dll!03B68C61` `0x80070002` (`ERROR_FILE_NOT_FOUND`) layout-init failures or `UIXn` stage activation prevent paintable `ColorFill`/`Graphic` elements from populating.
+
+
+---
+
+## 61. Phase 5C.51 — `UIXn.dll` `ShowHandler`/`LoadHandler` Trace & Deferred `CoreUIClientWindow` Event Re-Delivery
+
+### 1. Root-Cause Investigation & Findings
+- **`UIXn.dll` `ShowHandler` (`+0x00eb34` -> `+0x00eb48`) & `LoadHandler` (`+0x00eccc` -> `+0x00ece8`) Mapping**:
+  - Mapped the descriptor table at `UIXn.dll+0x00e640..0x00e680`:
+    - `0x1013f280` (`0x00f306be`, `"ShowHandler"` at `+0x18a094`) -> `0x1000eb35` (`+0x00eb34`, forwards `(r1, r2)` to vtable `+0x137938` slot 15 `+0x00eb48`).
+    - `0x1013f260` (`0x00f306c3`, `"LoadHandler"` at `+0x18a0d0`) -> `0x1000eccd` (`+0x00eccc`, checks `[r2+0x2d] == 0` and calls vtable `+0x137938` slot 17 `+0x00ece8` `RemoteSprite3d` creation).
+- **`UIXRender.dll` `SpPostEngineMessage` (`+0x429d4`) Gate Analysis**:
+  - Disassembled `UIXRender.dll+0x42e74` (`event_type=8` size) and `+0x43128` / `+0x43254` (`event_type=5` visible):
+    - Both check `[CWindow+0x9c]` / `[CWindow+0xa0]` via `+0x52450` before calling `SpPostEngineMessage` (`type=0` size, `type=0xe` visible). During initial `CoreUIClientCreate::vtable[4]`, `UIXn.dll` has not yet attached `[CWindow+0x9c/+0xa0]`, so both posts were skipped; additionally `+0x43128` early-returns when `[CWindow+0x118] == r1` (already `1`).
+- **Iteration 1 Fix** ([coreui_hle.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/coreui_hle.h), [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Stored `client_window_coreui_`, `client_window_cb_obj_`, `client_window_cb_fn4_`, and `client_window_visible_redelivered_` in `CoreUiHle`.
+  - Returned `0` from `CoreUIClientWindow::vtable[12]` (`GetVisible`) during initial `CWindow` creation and `1` once `CoreUIPageClient::vtable[6]` re-delivers `CoreUIClientWindow` events `(8, 5, 2)` after `UIXn` attaches.
+  - Verified in Iteration 1 that all three re-delivered events fired (`CoreUIClientWindow_slot11`, `slot12`, `slot9`), posted `ICoreUI_slot19` engine messages, woke `UIXn.dll+0x5b988` (`Run #606`) and `TextInputFramework.dll`, while `r1_14` remained at `tree_nodes=76`, `nonzero_4c=0`, `f54..64=0,0,0,nan,nan`.
+- **Iteration 2 Probe (Reverted)**:
+  - Tested transitioning `CoreUIClientWindow::vtable[11]` (`GetSize`) from `1440x2559` to `1440x2560` on re-delivery to force `UIXRender.dll+0x42eaa` (`bne.w 0x100642dc`), which triggered a UIX failfast (`exit=0xf0464645`); reverted `vtable[11]` to constant `1440x2560`.
+
+### 2. Results (Iteration 1, `FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=927`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `Watchdog timeout=yes`, `CPU LastError=<none>`, `syscalls=13923`, `unimpl_nt=1` (`NtGetNlsSectionPtr`), `win32k=11`, `modules=103`, `threads=14`.
+- `D3D11Hle`: `Present=2 (callback=2, 1440x2560, nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=4`, `RTVs/SRVs=0/2`, `VS/PS=0/0`, `Blend/DS/RS/Samp=4/1/1/1`.
+- Visual tree: `r1_14=0x31a15f0`, `tree_nodes=76`, `nonzero_4c=0`, `vtables={ +0x2128:76 }`.
+
+### 3. Next Blocker
+- `UIXRender.dll` now successfully posts size/visibility engine messages to `UIXn.dll+0x5b988` after `UIXn` attaches, yet `UIXn.dll`'s 76 `Visual` nodes remain un-sized (`f54..64=0,0,0,nan,nan`, `nonzero_4c=0`). Next sprint should inspect `UIXRender.dll+0x642dc` (why `2559->2560` hit `0xf0464645`) and trace `UIXn.dll+0x5b988` -> `LoadHandler` (`+0x00eccc`) / `ShowHandler` (`+0x00eb48`) dispatch.
