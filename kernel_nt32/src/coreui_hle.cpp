@@ -19,9 +19,9 @@ constexpr GuestAddr kDispatchLoopVa    = kFakeComPoolBase + 0x200u;
 constexpr GuestAddr kAgileResolveVa    = kFakeComPoolBase + 0x240u;
 constexpr GuestAddr kAgileAddRefVa     = kFakeComPoolBase + 0x280u;
 constexpr GuestAddr kTailCallTrampVa   = kFakeComPoolBase + 0x2C0u;
-constexpr uint32_t  kComObjPoolEndOff  = 0x00040000u; // 0x7FB21000..0x7FB5FFFF
-constexpr GuestAddr kMsgBufPoolBase    = kFakeComPoolBase + kComObjPoolEndOff;
-constexpr uint32_t  kMsgBufPoolSize    = kFakeComPoolSize - kComObjPoolEndOff; // 384 KB ring (0x7FB60000..0x7FBBFFFF)
+constexpr uint32_t  kComObjPoolEndOff  = 0x000A0000u; // 0x7FB21000..0x7FBBFFFF
+constexpr GuestAddr kMsgBufPoolBase    = 0x7A000000u; // Dedicated 16 MB CoreUI message/shared buffer pool
+constexpr uint32_t  kMsgBufPoolSize    = 0x01000000u; // 16 MB (0x7A000000..0x7AFFFFFF) to avoid ring-wrap clobbering in-flight/shared buffers
 
 constexpr uint32_t S_OK                 = 0x00000000u;
 constexpr uint32_t S_FALSE              = 0x00000001u;
@@ -344,7 +344,7 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
             }
             tc.Cpu().r[0] = tick_fn | 1u;
             tc.Cpu().r[1] = tick_ctx;
-            tc.Cpu().r[2] = 1u;
+            tc.Cpu().r[2] = 0u; // fQueryOnly=FALSE -> UIXRender.dll+0x3ac68 sets r1=1 (execute render frame)
             tc.Cpu().r[3] = tick_deadline_va;
             return;
         }
@@ -1864,6 +1864,11 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
     if (arena.ReserveAndCommit(kFakeComPoolBase, kFakeComPoolSize,
                                kPageRead | kPageWrite | kPageExec) != STATUS_SUCCESS) {
         Logger::Instance().Log(LogTag::THUNK, "CoreUiHle: failed to reserve/commit fake COM pool");
+        return false;
+    }
+    if (arena.ReserveAndCommit(kMsgBufPoolBase, kMsgBufPoolSize,
+                               kPageRead | kPageWrite) != STATUS_SUCCESS) {
+        Logger::Instance().Log(LogTag::THUNK, "CoreUiHle: failed to reserve/commit message buffer pool");
         return false;
     }
 

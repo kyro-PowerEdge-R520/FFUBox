@@ -1332,3 +1332,27 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - The UI thread (`tid=104`) now completes initialization without crashing, and the render thread (`tid=120`) wakes up and faults with `Dynarmic ExceptionRaised(12) at PC=0x93004628 LR=0x203912b SP=0x2ebfb40` before issuing `CreateRenderTargetView` / `ClearRTV` / `Draw*` / `Present`. Next sprint should diagnose `tid=120`'s `ExceptionRaised(12)` at `LR=0x203912b` (and implement `NtGetNlsSectionPtr` if needed).
+
+
+---
+
+## 50. Phase 5C.40 — Dedicated 16 MB `CoreUiHle` Message Pool & Render-Tick `fQueryOnly=FALSE`
+
+### 1. Root-Cause Investigation & Fixes
+- **Iteration 1 — Eliminate `tid=120` `Dynarmic ExceptionRaised(12)` (`NoExecuteFault`)** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Identified `Dynarmic::A32::Exception(12)` as `NoExecuteFault`. Narrow disassembly of `UIXRender.dll+0x390ee..+0x3912a` (`LR=0x203912b`) showed `UIXRender.dll+0x39074` reads the message opcode from `buf` (`ldr r2, [r7]`) and indexes a handler table (`ldr r4, [r3, #4]; blx r4`).
+  - Traced the corrupted opcode (`PC=0x93004628`) to `CoreUiHle::AllocMsgBuffer`: `kMsgBufPoolSize` was a 384 KB ring buffer (`0x7FB60000..0x7FBBFFFF`) that wrapped around after ~19,000 enqueued messages and overwrote in-flight queued messages and `vtable[24]` shared buffers.
+  - Moved `kMsgBufPoolBase` to a dedicated 16 MB pool (`0x7A000000..0x7AFFFFFF`) reserved and committed in `CoreUiHle::Install`.
+  - Completely eliminated `tid=120`'s `ExceptionRaised(12)` fault: `CoreUiHle` now dispatches **100%** of enqueued messages (`19052/19052`, up from `19044/18900`), `StartHost.exe` syscalls jumped from `9798` to `15069` (`+5271`), and `tid=120` stays alive in its vsync tick loop (`IDXGISwapChain::GetFrameStatistics` + `GetLastPresentCount`) with zero worker thread faults.
+- **Iteration 2 — `UIXRender.dll+0x3ac2c` Tick `fQueryOnly` Flag** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Narrowly disassembled `UIXRender.dll+0x3ac2c..+0x3ac98` (the registered render tick callback), finding `cbnz r7, 0x1003ac94`: passing `r1=1` (`tc.Cpu().r[2] = 1u`) inverted the execute flag to `0` (`fQueryOnly=TRUE`), whereas `r1=0` passes `r1=1` (`fExecute=TRUE`) to `[r9, #148]`.
+  - Changed `HandlePopDispatchTask` to pass `tc.Cpu().r[2] = 0u` when invoking the render tick callback.
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=1080`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `Watchdog timeout=yes`, `CPU LastError=<none>`, `syscalls=15079`, `unimpl_nt=1` (`NtGetNlsSectionPtr`), `win32k=11`, `modules=103`, `threads=13`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=10`, `Msgs enqueued/dispatched=19052/19052`, `vtable[28]=20266`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Present=0 (nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=3` (`1440x2560` backbuffer + two `1024x1024` SRV atlases, all `nonZero=no`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+
+### 3. Next Blocker
+- `tid=120` is now healthy and ticking continuously (`UIXRender.dll+0x3ac2c` -> `[r9, #148]` -> `IDXGISwapChain::GetFrameStatistics` / `GetLastPresentCount`), and `tid=104` completed its initial 19,052-message burst (`CoreUIPageClient::vtable[5]`), but `UIXRender.dll` has not yet issued `IDXGISwapChain::GetBuffer` / `CreateRenderTargetView` / `ClearRTV` / `Draw*` / `Present`. Next sprint should inspect the `[r9, #148]` render-tick callee in `UIXRender.dll` to see what dirty/visibility/frame-schedule condition is keeping it from entering its draw+present path.
