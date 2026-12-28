@@ -1644,3 +1644,27 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - `UIXRender.dll` now successfully posts size/visibility engine messages to `UIXn.dll+0x5b988` after `UIXn` attaches, yet `UIXn.dll`'s 76 `Visual` nodes remain un-sized (`f54..64=0,0,0,nan,nan`, `nonzero_4c=0`). Next sprint should inspect `UIXRender.dll+0x642dc` (why `2559->2560` hit `0xf0464645`) and trace `UIXn.dll+0x5b988` -> `LoadHandler` (`+0x00eccc`) / `ShowHandler` (`+0x00eb48`) dispatch.
+
+
+---
+
+## 62. Phase 5C.52 — Diagnose & Fix `0xF0464645` FailFast on `CoreUIClientWindow` Size Transition (`1440x2559 -> 1440x2560`)
+
+### 1. Root-Cause Investigation & Findings
+- **Diagnosed `0xF0464645` FailFast**:
+  - Re-enabled `CoreUIClientWindow::vtable[11]` (`GetSize`) `1440x2559 -> 1440x2560` transition on re-delivery so `UIXRender.dll+0x42eaa` enters `+0x642dc -> +0x42c78` and posts `SpPostEngineMessage(type=0xf, size=0x54)` to `UIXn.dll`.
+  - Added `EXCEPTION_RECORD` logging (`ctx.r[5]`) to `NtRaiseHardError` in [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp): revealed `code=0xe0464645`, `addr=KERNELBASE.dll+0x9e26a`, `p[0]=0x8001000e` (`RPC_E_*`), caught by `UIXRender.dll+0x5a1d0` SEH filter -> `RaiseFailFastException` (`0xe0464645 | 0x10000000 = 0xf0464645`).
+  - Traced stack (`UIXn.dll+0x69e8e` -> `UIXRender.dll+0x1a5a0` -> `UIXMobile.dll+0x32428/+0x3812c` -> `AppChromeAPI.dll+0xdbe4/+0x8a8a` -> `RPCRT4.dll+0x397e0`): `UIXMobile.dll` called into `AppChromeAPI.dll` (`IAppChrome`), which called `RPCShellChrome\Server` via `RPCRT4.dll`, failing with `0x8001000e` and raising `0xe0464645`.
+- **Fixes Applied** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp), [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp)):
+  - Added `Windows.UI.Core.CoreWindow` (`CoreWindowStatics` + `CoreWindow::get_Bounds`) HLE in `RoGetActivationFactory`.
+  - Added `AppChromeAPI.dll!CreateAppChrome` HLE returning fake `AppChrome` COM object, with `AppChrome::vtable[4]` returning `AppChromeChild` and `AppChrome::vtable[25]` (`UIXMobile.dll+0x156b8`) forwarding `NavigatingToReady` (enqueueing pending `page_clients_` `cb_fn3` `UIXMobile.dll+0x162c4` and re-delivering `CoreUIClientWindow` events `(8, 5, 2)`).
+  - Kept `CoreUIClientWindow::vtable[11]` `1440x2559 -> 1440x2560` transition active.
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=1044`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0` (cleared `0xf0464645` completely), `syscalls=9661`, `unimpl_nt=0`, `win32k=11`, `modules=100`, `threads=14`.
+- `D3D11Hle`: `Present=2 (callback=2, 1440x2560, nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=4`, `RTVs/SRVs=0/2`, `VS/PS=0/0`.
+- **New furthest frontier**: `StartHost.exe` survives the `1440x2559 -> 1440x2560` size transition and `AppChrome::vtable[25]` -> `UIXMobile.dll+0x162c4` (`OnNavigatedTo`), reaching a new NULL-dereference fault at `StartMenu.dll+0x54e56` (`LR=StartMenu.dll+0x56871`, `Memory fault (read32) at VA=0x0 R0=0x0`).
+
+### 3. Next Blocker
+- Inspect `StartMenu.dll+0x54e56` / `StartMenu.dll+0x56871` to see which COM/WinRT/AppChrome out-pointer is `NULL` (`R0=0x0`) after `OnNavigatedTo` + window size transition, so `StartHost.exe` completes layout and attaches `Sprite3d` (`+0x3e24`, `[r1_14+0x4c] > 0`).

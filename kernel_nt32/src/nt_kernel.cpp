@@ -4361,6 +4361,27 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             << ", params=0x" << std::hex << params_ptr
             << ", lr=" << SymbolizeAddress(ctx.Lr()) << ") — halting";
         Logger::Instance().Log(LogTag::SYSCALL, oss.str());
+        // If called from RaiseFailFastException, r5 holds EXCEPTION_RECORD*.
+        const GuestAddr exrec = ctx.r[5];
+        uint32_t ex_code = 0, ex_flags = 0, ex_addr = 0, ex_nparams = 0;
+        if (exrec >= 0x10000u &&
+            arena.ReadValue(exrec + 0x00, ex_code) &&
+            arena.ReadValue(exrec + 0x04, ex_flags) &&
+            arena.ReadValue(exrec + 0x0c, ex_addr) &&
+            arena.ReadValue(exrec + 0x10, ex_nparams)) {
+            std::ostringstream eoss;
+            eoss << "  HardError ExRec=0x" << std::hex << exrec
+                 << " code=0x" << ex_code << " flags=0x" << ex_flags
+                 << " addr=" << SymbolizeAddress(ex_addr)
+                 << " nparams=" << std::dec << ex_nparams;
+            for (uint32_t pi = 0; pi < std::min<uint32_t>(ex_nparams, 4u); ++pi) {
+                uint32_t pv = 0;
+                if (arena.ReadValue(exrec + 0x14u + pi * 4u, pv)) {
+                    eoss << " p[" << pi << "]=0x" << std::hex << pv;
+                }
+            }
+            Logger::Instance().Log(LogTag::SYSCALL, eoss.str());
+        }
         // Log symbolized code pointers from the calling stack to aid diagnosing unhandled exceptions.
         const GuestAddr sp = ctx.Sp();
         int shown = 0;

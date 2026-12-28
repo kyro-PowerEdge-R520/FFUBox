@@ -1011,6 +1011,95 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         return;
     }
 
+    if (std::strcmp(tag, "AppChrome") == 0) {
+        if (slot == 4 && a1 != 0) {
+            const GuestAddr child = MakeFakeComObject("AppChromeChild", 32);
+            tc.Arena().WriteValue(a1, child);
+        } else if (slot == 25) {
+            // AppChrome::vtable[25] (called from UIXMobile.dll+0x156b8 inside OnNavigatingTo):
+            // In real AppChromeAPI.dll this forwards to CoreUIPageClient::vtable[6] (NavigatingToReady).
+            // Enqueue any pending page_clients_ cb_fn3 (OnNavigatedTo) and re-deliver
+            // CoreUIClientWindow events (8, 5, 2) with the 1440x2559 -> 1440x2560 size transition.
+            GuestAddr listener = 0, cb_fn3 = 0, owner_coreui = 0;
+            GuestAddr cw_coreui = 0, cw_cb_obj = 0, cw_cb_fn4 = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (auto& kv : page_clients_) {
+                    if (kv.second.cb_fn3 != 0 && kv.second.listener != 0 && kv.second.owner_coreui != 0) {
+                        listener = kv.second.listener;
+                        cb_fn3 = kv.second.cb_fn3;
+                        owner_coreui = kv.second.owner_coreui;
+                        kv.second.cb_fn3 = 0;
+                        break;
+                    }
+                }
+                if (!client_window_visible_redelivered_ &&
+                    client_window_coreui_ != 0 && client_window_cb_obj_ != 0 && client_window_cb_fn4_ != 0) {
+                    client_window_visible_redelivered_ = true;
+                    cw_coreui = client_window_coreui_;
+                    cw_cb_obj = client_window_cb_obj_;
+                    cw_cb_fn4 = client_window_cb_fn4_;
+                }
+            }
+            if (listener != 0 && cb_fn3 != 0 && owner_coreui != 0) {
+                QueuedTask t;
+                t.target_coreui = owner_coreui;
+                t.target_handler_id = 0;
+                t.callback_fn = cb_fn3 & ~1u;
+                t.callback_ctx = listener;
+                t.buf_va = 0;
+                t.msg_size = 0;
+                EnqueueTaskFront(t);
+                std::ostringstream oss;
+                oss << "[HLE-COM]   -> AppChrome::vtable[25] enqueued cb_fn3="
+                    << kernel_->SymbolizeAddress(cb_fn3 & ~1u) << " listener=0x" << std::hex << listener;
+                Logger::Instance().Log(LogTag::THUNK, oss.str());
+                std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            }
+            if (cw_coreui != 0) {
+                QueuedTask t;
+                t.target_coreui = cw_coreui;
+                t.target_handler_id = 0;
+                t.callback_fn = cw_cb_fn4 & ~1u;
+                t.callback_ctx = cw_cb_obj;
+                t.msg_size = 0;
+                for (uint32_t ev : {8u, 5u, 2u}) {
+                    t.buf_va = ev;
+                    EnqueueTask(t);
+                }
+                std::ostringstream oss;
+                oss << "[HLE-COM]   -> AppChrome::vtable[25] re-delivered CoreUIClientWindow events (8,5,2) to cb_obj=0x"
+                    << std::hex << cw_cb_obj << " on coreui=0x" << cw_coreui;
+                Logger::Instance().Log(LogTag::THUNK, oss.str());
+                std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            }
+        }
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "CoreWindowStatics") == 0) {
+        if (slot == 6) {
+            // ICoreWindowStatic::GetForCurrentThread(this, ICoreWindow** ppWindow)
+            const GuestAddr win = MakeFakeComObject("CoreWindow", 64);
+            if (a1 != 0) tc.Arena().WriteValue(a1, win);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
+    if (std::strcmp(tag, "CoreWindow") == 0) {
+        if (slot == 7 && a1 != 0) {
+            // ICoreWindow::get_Bounds(this, Rect* value) -> {0, 0, 1440, 2560}
+            const float rect[4] = {0.0f, 0.0f, 1440.0f, 2560.0f};
+            tc.Arena().WriteDirect(a1, rect, sizeof(rect));
+        }
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+
     if (std::strcmp(tag, "CoreUIClientWindow") == 0) {
         if (slot == 3) {
             uint32_t id = 0;
@@ -1047,10 +1136,16 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             return;
         }
         if (slot == 11) {
-            // GetSize(this, &out_size) -> {width=1440, height=2560}
+            // GetSize(this, &out_size) -> transition 1440x2559 -> 1440x2560 on re-delivery
+            // so UIXRender+0x42eaa enters +0x642dc (+0x42c78).
+            uint32_t h = 2559u;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                h = client_window_visible_redelivered_ ? 2560u : 2559u;
+            }
             if (a1 != 0) {
                 tc.Arena().WriteValue(a1 + 0, 1440u);
-                tc.Arena().WriteValue(a1 + 4, 2560u);
+                tc.Arena().WriteValue(a1 + 4, h);
             }
             tc.SetReturnU32(S_OK);
             return;
@@ -2240,6 +2335,22 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
             }
         }
 
+        if (class_name == "Windows.UI.Core.CoreWindow") {
+            const GuestAddr fake = MakeFakeComObject("CoreWindowStatics", 16);
+            if (factory_va != 0) {
+                tc.Arena().WriteValue(factory_va, fake);
+            }
+            std::ostringstream oss;
+            oss << "[HLE-COM] RoGetActivationFactory(\"" << class_name
+                << "\", iid=0x" << std::hex << iid_va
+                << ", lr=" << kernel_->SymbolizeAddress(tc.Cpu().Lr())
+                << ") -> 0x" << fake << " (S_OK)";
+            Logger::Instance().Log(LogTag::THUNK, oss.str());
+            std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+
         if (class_name == "Windows.Internal.StateRepository.TileDataLayer.AppInfo") {
             const GuestAddr fake = MakeFakeComObject("StateRepoAppInfoStatics", 16);
             if (factory_va != 0) {
@@ -2273,6 +2384,25 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
             tc.Arena().WriteValue(factory_va, static_cast<uint32_t>(0));
         }
         tc.SetReturnU32(0x80040154u); // REGDB_E_CLASSNOTREG
+    });
+
+    // Phase 5C.52: HLE AppChromeAPI.dll!CreateAppChrome(REFIID riid, void** ppv)
+    // so UIXMobile.dll does not fall back to RPCShellChrome\Server RPC (0x8001000e)
+    // and trigger 0xE0464645 / 0xF0464645 failfast on window size transition.
+    hle.RegisterExportHook("AppChromeAPI.dll", "CreateAppChrome", [this](ThunkCallContext& tc) {
+        const GuestAddr riid_va = tc.ReadArgU32(0);
+        const GuestAddr out_va = tc.ReadArgU32(1);
+        const GuestAddr fake = MakeFakeComObject("AppChrome", 64);
+        if (out_va != 0) {
+            tc.Arena().WriteValue(out_va, fake);
+        }
+        std::ostringstream oss;
+        oss << "[HLE-COM] AppChromeAPI!CreateAppChrome(riid=0x" << std::hex << riid_va
+            << ", out=0x" << out_va << ", lr=" << kernel_->SymbolizeAddress(tc.Cpu().Lr())
+            << ") -> 0x" << fake << " (S_OK)";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        tc.SetReturnU32(S_OK);
     });
 
     // Phase 5C.9: real combase CoInitializeSecurity fails with E_OUTOFMEMORY under emulation,
