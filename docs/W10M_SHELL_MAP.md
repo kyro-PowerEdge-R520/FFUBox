@@ -1558,3 +1558,30 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - `UIXn.dll` creates 76 `Splash::Rendering::Visual` containers (`+0x2128`) but 0 `Splash::Rendering::Sprite3d` (`+0x3e24`, `RemoteSprite3d` class ID `0x00490395`) leaf visuals. Next sprint should trace `UIXn.dll` `RemoteSprite3d` (`+0x7c2ec`) instantiation from `ColorFill`/`Graphic`/`Text` `ViewItem`s (and check why `TileDataModelChildItem` faulted at `StartMenu.dll+0x5fd1e` when yielded) so at least one `Sprite3d` attaches under `r1_14` (`[r1_14+0x4c] > 0`).
+
+
+---
+
+## 59. Phase 5C.49 — `UIXn.dll!RemoteSprite3d` Call-Chain Trace & `TileDataModelChildItem` `vtable[15]` Null-Deref Fix
+
+### 1. Root-Cause Investigation & Findings
+- **`UIXn.dll!RemoteSprite3d` (`+0x7c2ec`, class ID `0x00490395`) Call-Chain Trace**:
+  - Mapped the `Remote*` descriptor table in `UIXn.dll` `.rdata` around `+0x13f884..+0x13f9e4`:
+    - `RemoteVisual`: desc `+0x13f9e4`, ctor `+0x115d75`, class ID `0x0049038d` (low 16 bits `0x38d`, instantiated at `UIXn.dll+0xf2c0c`).
+    - `RemoteSprite3d`: desc `+0x13f8e4`, ctor `+0x7c2ed` (vtable `+0x13997c`), class ID `0x00490395` (low 16 bits `0x395`).
+  - Traced `RemoteSprite3d` (`movw r0, #0x395; bl #0x45178`) up its exact call chain in `UIXn.dll`:
+    - `+0x0f399c` & `+0x0f3a20` (`movw r0, #0x395; bl #0x45178`) <- `+0x0f3bd0` (8-way `tbb` factory switch) <- `+0x096ce8` (PGO cold block) <- `+0x00bb38` (cache lookup `bl #0xcc54`) <- hot callers `+0x44b50` & `+0x459e0` <- `+0x00ed30` <- `+0x00ece8` (vtable slot at `.rdata+0x13797c`).
+- **5C.47 `TileDataModelChildItem` Fault Root Cause (`StartMenu.dll+0x5fd1e`) & Fix**:
+  - Disassembled `StartMenu.dll+0x5fd0c..+0x5fd28`: `+0x5fd12` invokes `vtable[15]` (`+0x3c`) with `a2 = &out_ptr ([sp, #0x14])`, checks `blt #0x5fdca` on negative `HRESULT`, and otherwise dereferences `[sp, #0x14]` at `+0x5fd24`. Returning `S_OK` without writing `*a2` caused the null-pointer fault in 5C.47.
+  - Re-enabled `TileDataModelChildItem` + `TileDataModelEmptyEnum` in [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp) and handled `slot == 15` to write `0` to `*a2` and return `E_NOTIMPL` (`0x80004001`).
+  - `StartHost.exe` now runs cleanly to the 15s watchdog with `TileDataModelChildItem` active (`CPU LastError=<none>`, `Watchdog timeout=yes`, `Msgs enqueued/dispatched=18521/18521`, `syscalls=13322`).
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=964`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `Watchdog timeout=yes`, `CPU LastError=<none>`, `syscalls=13322`, `unimpl_nt=1` (`NtGetNlsSectionPtr`), `win32k=11`, `modules=103`, `threads=14`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=10`, `Msgs enqueued/dispatched=18521/18521`, `vtable[28]=19613`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Present=2 (callback=2, 1440x2560, nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, `DrawIndexed=0`, `Buffers=3`, `Textures=4` (`0x7f810190` 32x32 `nonZero=yes (21 B)`), `RTVs/SRVs=0/2`, `VS/PS=0/0`, `InputLayouts=0`, `Blend/DS/RS/Samp=4/1/1/1`.
+- Visual tree: `r1_14=0x31a15f0`, `tree_nodes=76`, `nonzero_4c=0`, `vtables={ +0x2128:76 }`.
+
+### 3. Next Blocker
+- `TileDataModelChildItem` now runs cleanly without faulting, but `UIXn.dll+0x00ece8` (`RemoteSprite3d` creation) still has not attached any `Splash::Rendering::Sprite3d` (`+0x3e24`) under `r1_14` (`tree_nodes=76`, `nonzero_4c=0`). Next sprint should inspect what triggers `UIXn.dll+0x00ece8` (vtable `.rdata+0x13797c`) and whether `UIXn.dll` layout/paint or `StartMenu.dll` tile-property binding is gating `Sprite3d` attachment.

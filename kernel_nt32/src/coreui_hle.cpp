@@ -530,7 +530,9 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             std::strcmp(tag, "TileDataModelObj") == 0 ||
             std::strcmp(tag, "TileDataModelSubObj") == 0 ||
             std::strcmp(tag, "TileDataModelItem") == 0 ||
+            std::strcmp(tag, "TileDataModelChildItem") == 0 ||
             std::strcmp(tag, "TileDataModelItemEnum") == 0 ||
+            std::strcmp(tag, "TileDataModelEmptyEnum") == 0 ||
             std::strcmp(tag, "TileDataModelStream") == 0 ||
             std::strcmp(tag, "StateRepoAppInfoStatics") == 0 ||
             std::strcmp(tag, "CoreUIAnonymousStream") == 0 ||
@@ -1839,11 +1841,13 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         return;
     }
 
-    if (std::strcmp(tag, "TileDataModelItem") == 0) {
+    if (std::strcmp(tag, "TileDataModelItem") == 0 ||
+        std::strcmp(tag, "TileDataModelChildItem") == 0) {
+        const bool is_child = (std::strcmp(tag, "TileDataModelChildItem") == 0);
         if (slot == 5) {
             // StartMenu.dll+0x82ec4: vtable[5](this, GUID/id* out [r1])
             if (a1 != 0) {
-                const uint32_t id[4] = {1u, 0u, 0u, 0u};
+                const uint32_t id[4] = {is_child ? 2u : 1u, 0u, 0u, 0u};
                 tc.Arena().Write(a1, id, sizeof(id));
             }
             tc.SetReturnU32(S_OK);
@@ -1866,15 +1870,41 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         if (slot == 10 || slot == 14) {
             // StartMenu.dll+0x82cf0 / +0xe194e (slot 10) and +0xe130c (slot 14):
             // vtable[10/14](this, IEnum** ppEnum [r1])
-            const GuestAddr sub_enum = MakeFakeComObject("TileDataModelItemEnum", 16);
+            const GuestAddr sub_enum = MakeFakeComObject(
+                is_child ? "TileDataModelEmptyEnum" : "TileDataModelItemEnum", 16);
             if (a1 != 0) tc.Arena().WriteValue(a1, sub_enum);
             tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 15) {
+            // StartMenu.dll+0x5fd12: vtable[15](this, r1, IOut** ppOut [r2])
+            // Return E_NOTIMPL so caller takes blt #0x5fdca instead of dereferencing null *ppOut.
+            if (a2 != 0) tc.Arena().WriteValue(a2, static_cast<uint32_t>(0));
+            tc.SetReturnU32(0x80004001u); // E_NOTIMPL
             return;
         }
     }
 
     if (std::strcmp(tag, "TileDataModelItemEnum") == 0 && slot == 3) {
-        // StartMenu.dll+0xe12bc: vtable[3](this, IOut** ppOut [r1]) -> S_FALSE (no children)
+        // StartMenu.dll+0x82cf4: yield 1 TileDataModelChildItem per enumerator, then S_FALSE.
+        bool first_child = false;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            static std::unordered_set<GuestAddr> yielded_enums;
+            first_child = yielded_enums.insert(this_va).second;
+        }
+        if (first_child) {
+            const GuestAddr child = MakeFakeComObject("TileDataModelChildItem", 32);
+            if (a1 != 0) tc.Arena().WriteValue(a1, child);
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (a1 != 0) tc.Arena().WriteValue(a1, static_cast<uint32_t>(0));
+        tc.SetReturnU32(S_FALSE);
+        return;
+    }
+
+    if (std::strcmp(tag, "TileDataModelEmptyEnum") == 0 && slot == 3) {
         if (a1 != 0) tc.Arena().WriteValue(a1, static_cast<uint32_t>(0));
         tc.SetReturnU32(S_FALSE);
         return;
