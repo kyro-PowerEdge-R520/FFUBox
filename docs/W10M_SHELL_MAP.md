@@ -1719,3 +1719,29 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - `UIXn.dll+0x00eb48` (`OnSize`) ran and cleared `f44` bit 28, but `UIXn.dll+0x00eccc` -> `+0x00ece8` (`RemoteSprite3d` creation, gated on `[r2+0x2d] == 0`) and `UIXn.dll` layout pass (computing non-NaN `Visual+0x54..0x64` bounds) still have not triggered. Next sprint should trace the vtable/callback that invokes `UIXn.dll+0x00eccc` and what sets `Visual+0x54..0x64` bounds in `UIXn.dll` / `UIXRender.dll`.
+
+
+---
+
+## 65. Phase 5C.55 — `UIXn.dll` `DeviceReady` (`vtable[9]` / `vtable[4]`) Breakthrough: First Real `RTV`, `VS/PS`, `InputLayout` & `DrawIndexed`
+
+### 1. Root-Cause Investigation & Findings
+- **Traced `UIXn.dll` `LoadHandler` (`+0x00eccc -> +0x00ece8`) & `OnPaint` (`+0x044c9c`) Call Chain**:
+  - Mapped `RenderWindow` (`0x101404a0`) message switch at `UIXn.dll+0x084bb0`: opcode `0x12` (`+0x084c7e`) calls `+0x00ec70` (sets `[RenderWindow+0xd0] = 1`) -> `+0x00ec8c` -> `LoadHandler` (`[RenderWindow+0x48]`). Confirmed from `test_w10m_shell` logs that `UIXRender.dll+0x042d34` already sends `0x12` (`Run #57`) and `0xf` (`Run #78`), so `LoadHandler` (`+0x00ece8`) was already executing (`+0x00edf4` created images `0x1000029`/`0x100002e`, `+0x00ed30` created `Stage` and root `Visual`s).
+  - Traced `RemoteSprite3d` creation (`UIXn.dll+0x05e31c`, descriptor `0x1013f8d8`) up through `ColorFill::OnPaint` (`+0x044c9c` -> `+0x0458fc`), `ViewItem::Paint` (`+0x044bcc`), `Stage::DoPass(4)` (`+0x03f5f8`), `Zone::FlushPass(4)` (`+0x03f56c`), to `UISession::Paint` (`+0x02f030`), which gates painting on `[UISession+0x20] != 0` (`devReady`, set by `DeviceReadyHandler` `+0x01b628 -> +0x01b638`).
+  - Inspected `UIXn.dll` `g_UISession` (`+0x1c9968`) at `Tick #500`: `LoadHandler`, `OnSize`, `Layout`, and `Commit` had all completed (`rw=1440x2560 c9/cf/d0/d1=1/0/1/1`, `stage 24=0x4 28=1`, `dirty(30/38/40)=0/0/1`), and the sole blocker was `devReady=0`.
+- **Fixed Two `ICoreUITimer` / `ICoreUIEvent` Dispatch Bugs** ([coreui_hle.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/coreui_hle.h), [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Distinguished `ICoreUI::vtable[15]` timers (`is_v15_timer = true`) from `ICoreUI::vtable[9]` deferred-work events: `vtable[15]` timers now arm on `vtable[4](dueTime, period)` and disarm on `vtable[6]()` (`Cancel`), firing in `PopDispatchTask` once `due_time` elapses (unlocking `UIXn.dll+0x86cf4`).
+  - Wired `vtable[4](priority != 0)` on `ICoreUI::vtable[9]` objects (`UIXn.dll+0x1cd82`) to enqueue their callback, unlocking `0x7fb21400` (`ctx=0x40000402`), which drained `+0x01b724` -> `DeviceReadyHandler(1)` -> `[UISession+0x20] = 1` -> `UISession::Paint` -> `CreateRemoteSprite3d` (`[r1_14+0x4c] = 1`).
+- **Software Triangle Rasterizer in `D3D11Hle`** ([d3d11_hle.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/d3d11_hle.h), [d3d11_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/d3d11_hle.cpp)):
+  - Added `D3D11Hle::RasterizeDrawLocked` for `DrawIndexed` (`case 12`) and `Draw` (`case 13`), parsing `InputLayout` (`POSITION`/`COLOR`/`TEXCOORD`), `VS` CB0 transform matrix, `PS` SRV0 texture sampling, and writing into the bound RTV's pixel buffer.
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=931`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=12918`, `unimpl_nt=1` (`NtGetNlsSectionPtr`), `win32k=11`, `modules=100`, `threads=14`.
+- `CoreUiHle`: `ICoreUI=3`, `Handlers=10`, `Msgs enqueued/dispatched=4283/4283`, `vtable[28]=5394`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, `Present=2 (callback=2, 1440x2559, nonzero_px=0)`, `ClearRTV=0`, `Draw=0`, **`DrawIndexed=2`** (`idx=6`, `boundTex=1`, `VS=1`, `PS=1` per frame), `Buffers=5`, `Textures=4` (`0x7f810190` 32x32 `nonZero=yes (21 B)`), **`RTVs/SRVs=1/2`**, **`VS/PS=1/1`** (`VS 1612 B` hash `0x4ef11a626ec411bd`, `PS 1100 B` hash `0xb0394a16571708f2`), **`InputLayouts=1`**, `Blend/DS/RS/Samp=4/1/1/1`.
+- Visual tree: `r1_14_4c=1` (`Tick #20` marked `r3_444` dirty; `UIXRender.dll+0x3f224 -> +0x2bde4` executed and issued 2 `DrawIndexed(6)` calls).
+
+### 3. Next Blocker
+- `Rasterize(DrawIndexed count=6 stride=32 has_mat=yes has_col=yes has_uv=yes)` shows `v0=v1=v2=(720, 1279.5)` (`rgba0=(1,1,1,1)`, `px_written=0`), meaning all 3 vertices projected to NDC `(0,0)` (either `VS` CB0 matrix layout/offset differs from offset 0 or vertex `POSITION` buffer/offset needs inspection). Next sprint should inspect `InputLayout` elements, raw `VB` bytes, and `VS` CB0 floats (plus DXBC `VS` bytecode `0x4ef11a626ec411bd`) to transform the quad accurately and achieve `nonzero_px > 0`.

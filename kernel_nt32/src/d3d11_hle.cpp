@@ -348,6 +348,279 @@ D3D11Hle::Stats D3D11Hle::GetStats() const {
     return s;
 }
 
+void D3D11Hle::RasterizeDrawLocked(bool indexed, uint32_t count, uint32_t start, int32_t base_vertex) {
+    if (count < 3) return;
+    const GuestAddr rtv_va = pipeline_.rtvs[0];
+    if (rtv_va == 0) return;
+    auto vit = views_.find(rtv_va);
+    if (vit == views_.end()) return;
+    auto tit = textures_.find(vit->second.resource_va);
+    if (tit == textures_.end()) return;
+    Texture2DResource& rt = tit->second;
+    if (rt.pixels.empty() || rt.width == 0 || rt.height == 0) return;
+    const bool is_bgra = (rt.format == 87 || rt.format == 88 || rt.format == 91);
+    const bool is_rgba = (rt.format == 28 || rt.format == 29);
+    if (!is_bgra && !is_rgba) return;
+
+    const GuestAddr vb_va = pipeline_.vbs[0];
+    auto vbit = buffers_.find(vb_va);
+    if (vbit == buffers_.end() || vbit->second.data.empty()) return;
+    const auto& vb = vbit->second.data;
+    const uint32_t stride = pipeline_.vb_strides[0] ? pipeline_.vb_strides[0] : 16u;
+    const uint32_t vb_off = pipeline_.vb_offsets[0];
+
+    const std::vector<uint8_t>* ib = nullptr;
+    uint32_t ib_stride = 2;
+    if (indexed) {
+        auto ibit = buffers_.find(pipeline_.ib);
+        if (ibit == buffers_.end() || ibit->second.data.empty()) return;
+        ib = &ibit->second.data;
+        ib_stride = (pipeline_.ib_format == 42) ? 4u : 2u;
+    }
+
+    uint32_t pos_off = 0, pos_fmt = 6;
+    bool has_color = false;
+    uint32_t col_off = 0, col_fmt = 0;
+    bool has_uv = false;
+    uint32_t uv_off = 0;
+    auto ilit = input_layouts_.find(pipeline_.input_layout);
+    if (ilit != input_layouts_.end()) {
+        uint32_t running_off = 0;
+        for (const auto& el : ilit->second.elements) {
+            if (el.input_slot != 0) continue;
+            const uint32_t off = (el.aligned_byte_offset == 0xFFFFFFFFu) ? running_off : el.aligned_byte_offset;
+            if (el.semantic_name == "POSITION" || el.semantic_name == "SV_POSITION" || el.semantic_name == "SV_Position") {
+                pos_off = off;
+                pos_fmt = el.format;
+            } else if (el.semantic_name == "COLOR" && !has_color) {
+                has_color = true;
+                col_off = off;
+                col_fmt = el.format;
+            } else if (el.semantic_name == "TEXCOORD" && !has_uv) {
+                has_uv = true;
+                uv_off = off;
+            }
+            uint32_t el_sz = 16;
+            if (el.format == 2) el_sz = 16;
+            else if (el.format == 6) el_sz = 12;
+            else if (el.format == 16) el_sz = 8;
+            else if (el.format == 28 || el.format == 87 || el.format == 41) el_sz = 4;
+            running_off = off + el_sz;
+        }
+    }
+
+    float vp_x = 0.0f, vp_y = 0.0f;
+    float vp_w = static_cast<float>(rt.width);
+    float vp_h = static_cast<float>(rt.height);
+    if (!pipeline_.viewports.empty() && pipeline_.viewports[0].width > 0.0f && pipeline_.viewports[0].height > 0.0f) {
+        vp_x = pipeline_.viewports[0].top_left_x;
+        vp_y = pipeline_.viewports[0].top_left_y;
+        vp_w = pipeline_.viewports[0].width;
+        vp_h = pipeline_.viewports[0].height;
+    }
+
+    bool has_mat = false;
+    float mat[16]{};
+    if (pipeline_.vs_cbs[0] != 0) {
+        auto cbit = buffers_.find(pipeline_.vs_cbs[0]);
+        if (cbit != buffers_.end() && cbit->second.data.size() >= 64) {
+            std::memcpy(mat, cbit->second.data.data(), 64);
+            for (float v : mat) {
+                if (v != 0.0f && std::isfinite(v)) { has_mat = true; break; }
+            }
+        }
+    }
+
+    const Texture2DResource* srv_tex = nullptr;
+    if (pipeline_.ps_srvs[0] != 0) {
+        auto svit = views_.find(pipeline_.ps_srvs[0]);
+        if (svit != views_.end()) {
+            auto stit = textures_.find(svit->second.resource_va);
+            if (stit != textures_.end() && !stit->second.pixels.empty() &&
+                stit->second.width > 0 && stit->second.height > 0 &&
+                stit->second.has_nonzero_data) {
+                srv_tex = &stit->second;
+            }
+        }
+    }
+
+    struct SoftVert {
+        float sx, sy;
+        float r, g, b, a;
+        float u, v;
+    };
+
+    auto read_f32 = [](const std::vector<uint8_t>& buf, uint32_t off) -> float {
+        if (off + 4 > buf.size()) return 0.0f;
+        float f = 0.0f;
+        std::memcpy(&f, buf.data() + off, 4);
+        return std::isfinite(f) ? f : 0.0f;
+    };
+
+    auto fetch_vert = [&](uint32_t i) -> SoftVert {
+        uint32_t vi = start + i;
+        if (indexed) {
+            const uint32_t idx_byte = pipeline_.ib_offset + (start + i) * ib_stride;
+            if (idx_byte + ib_stride <= ib->size()) {
+                if (ib_stride == 4) {
+                    uint32_t idx32 = 0;
+                    std::memcpy(&idx32, ib->data() + idx_byte, 4);
+                    vi = static_cast<uint32_t>(static_cast<int32_t>(idx32) + base_vertex);
+                } else {
+                    uint16_t idx16 = 0;
+                    std::memcpy(&idx16, ib->data() + idx_byte, 2);
+                    vi = static_cast<uint32_t>(static_cast<int32_t>(idx16) + base_vertex);
+                }
+            }
+        }
+        const uint32_t base = vb_off + vi * stride;
+        const float px = read_f32(vb, base + pos_off);
+        const float py = read_f32(vb, base + pos_off + 4);
+        const float pz = (pos_fmt == 16) ? 0.0f : read_f32(vb, base + pos_off + 8);
+        const float pw = (pos_fmt == 2) ? read_f32(vb, base + pos_off + 12) : 1.0f;
+
+        float sx = px, sy = py;
+        if (has_mat) {
+            const float cx = px * mat[0] + py * mat[4] + pz * mat[8]  + pw * mat[12];
+            const float cy = px * mat[1] + py * mat[5] + pz * mat[9]  + pw * mat[13];
+            const float cw = px * mat[3] + py * mat[7] + pz * mat[11] + pw * mat[15];
+            const float cx2 = mat[0] * px + mat[1] * py + mat[2] * pz + mat[3] * pw;
+            const float cy2 = mat[4] * px + mat[5] * py + mat[6] * pz + mat[7] * pw;
+            const float cw2 = mat[12] * px + mat[13] * py + mat[14] * pz + mat[15] * pw;
+            if (std::fabs(cw) > 1e-5f && std::fabs(cx / cw) <= 2.5f && std::fabs(cy / cw) <= 2.5f) {
+                sx = vp_x + ((cx / cw) * 0.5f + 0.5f) * vp_w;
+                sy = vp_y + (0.5f - (cy / cw) * 0.5f) * vp_h;
+            } else if (std::fabs(cw2) > 1e-5f && std::fabs(cx2 / cw2) <= 2.5f && std::fabs(cy2 / cw2) <= 2.5f) {
+                sx = vp_x + ((cx2 / cw2) * 0.5f + 0.5f) * vp_w;
+                sy = vp_y + (0.5f - (cy2 / cw2) * 0.5f) * vp_h;
+            } else if (std::fabs(px) <= 1.5f && std::fabs(py) <= 1.5f) {
+                sx = vp_x + (px * 0.5f + 0.5f) * vp_w;
+                sy = vp_y + (0.5f - py * 0.5f) * vp_h;
+            }
+        } else if (std::fabs(px) <= 1.5f && std::fabs(py) <= 1.5f) {
+            sx = vp_x + (px * 0.5f + 0.5f) * vp_w;
+            sy = vp_y + (0.5f - py * 0.5f) * vp_h;
+        }
+
+        SoftVert sv{sx, sy, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f};
+        if (has_color && base + col_off + 4 <= vb.size()) {
+            if (col_fmt == 2 && base + col_off + 16 <= vb.size()) {
+                sv.r = read_f32(vb, base + col_off + 0);
+                sv.g = read_f32(vb, base + col_off + 4);
+                sv.b = read_f32(vb, base + col_off + 8);
+                sv.a = read_f32(vb, base + col_off + 12);
+            } else if (col_fmt == 87 || col_fmt == 88 || col_fmt == 91) {
+                sv.b = vb[base + col_off + 0] / 255.0f;
+                sv.g = vb[base + col_off + 1] / 255.0f;
+                sv.r = vb[base + col_off + 2] / 255.0f;
+                sv.a = vb[base + col_off + 3] / 255.0f;
+            } else {
+                sv.r = vb[base + col_off + 0] / 255.0f;
+                sv.g = vb[base + col_off + 1] / 255.0f;
+                sv.b = vb[base + col_off + 2] / 255.0f;
+                sv.a = vb[base + col_off + 3] / 255.0f;
+            }
+        }
+        if (has_uv) {
+            sv.u = read_f32(vb, base + uv_off);
+            sv.v = read_f32(vb, base + uv_off + 4);
+        }
+        return sv;
+    };
+
+    const uint32_t tris = count / 3;
+    uint32_t pixels_written = 0;
+    const SoftVert v0_dbg = fetch_vert(0);
+    const SoftVert v1_dbg = fetch_vert(1);
+    const SoftVert v2_dbg = fetch_vert(2);
+
+    for (uint32_t t = 0; t < tris && t < 4096; ++t) {
+        const SoftVert v0 = fetch_vert(t * 3 + 0);
+        const SoftVert v1 = fetch_vert(t * 3 + 1);
+        const SoftVert v2 = fetch_vert(t * 3 + 2);
+
+        const int32_t min_x = std::max<int32_t>(0, static_cast<int32_t>(std::floor(std::min({v0.sx, v1.sx, v2.sx}))));
+        const int32_t max_x = std::min<int32_t>(static_cast<int32_t>(rt.width) - 1, static_cast<int32_t>(std::ceil(std::max({v0.sx, v1.sx, v2.sx}))));
+        const int32_t min_y = std::max<int32_t>(0, static_cast<int32_t>(std::floor(std::min({v0.sy, v1.sy, v2.sy}))));
+        const int32_t max_y = std::min<int32_t>(static_cast<int32_t>(rt.height) - 1, static_cast<int32_t>(std::ceil(std::max({v0.sy, v1.sy, v2.sy}))));
+        if (min_x > max_x || min_y > max_y) continue;
+
+        const float area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v2.sx - v0.sx) * (v1.sy - v0.sy);
+        if (std::fabs(area) < 1e-4f) continue;
+        const float inv_area = 1.0f / area;
+
+        for (int32_t y = min_y; y <= max_y; ++y) {
+            const float py = static_cast<float>(y) + 0.5f;
+            uint8_t* row = rt.pixels.data() + static_cast<size_t>(y) * rt.width * 4u;
+            for (int32_t x = min_x; x <= max_x; ++x) {
+                const float px = static_cast<float>(x) + 0.5f;
+                const float w0 = ((v1.sx - px) * (v2.sy - py) - (v2.sx - px) * (v1.sy - py)) * inv_area;
+                const float w1 = ((v2.sx - px) * (v0.sy - py) - (v0.sx - px) * (v2.sy - py)) * inv_area;
+                const float w2 = 1.0f - w0 - w1;
+                if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
+
+                float r = w0 * v0.r + w1 * v1.r + w2 * v2.r;
+                float g = w0 * v0.g + w1 * v1.g + w2 * v2.g;
+                float b = w0 * v0.b + w1 * v1.b + w2 * v2.b;
+                float a = w0 * v0.a + w1 * v1.a + w2 * v2.a;
+
+                if (srv_tex != nullptr && has_uv) {
+                    const float u = std::clamp(w0 * v0.u + w1 * v1.u + w2 * v2.u, 0.0f, 1.0f);
+                    const float v = std::clamp(w0 * v0.v + w1 * v1.v + w2 * v2.v, 0.0f, 1.0f);
+                    const uint32_t tx = std::min(srv_tex->width - 1, static_cast<uint32_t>(u * (srv_tex->width - 1)));
+                    const uint32_t ty = std::min(srv_tex->height - 1, static_cast<uint32_t>(v * (srv_tex->height - 1)));
+                    const size_t toff = (static_cast<size_t>(ty) * srv_tex->width + tx) * 4u;
+                    if (toff + 4 <= srv_tex->pixels.size()) {
+                        const bool srv_bgra = (srv_tex->format == 87 || srv_tex->format == 88 || srv_tex->format == 91);
+                        const float sr = srv_tex->pixels[toff + (srv_bgra ? 2 : 0)] / 255.0f;
+                        const float sg = srv_tex->pixels[toff + 1] / 255.0f;
+                        const float sb = srv_tex->pixels[toff + (srv_bgra ? 0 : 2)] / 255.0f;
+                        const float sa = srv_tex->pixels[toff + 3] / 255.0f;
+                        if (sa > 0.0f || sr > 0.0f || sg > 0.0f || sb > 0.0f) {
+                            r *= sr; g *= sg; b *= sb; a *= sa;
+                        }
+                    }
+                }
+
+                uint8_t* dst = row + static_cast<size_t>(x) * 4u;
+                const uint8_t b0 = FloatToU8(is_bgra ? b : r);
+                const uint8_t b1 = FloatToU8(g);
+                const uint8_t b2 = FloatToU8(is_bgra ? r : b);
+                const uint8_t b3 = FloatToU8(a);
+                if (b0 || b1 || b2 || b3) {
+                    dst[0] = b0;
+                    dst[1] = b1;
+                    dst[2] = b2;
+                    dst[3] = b3;
+                    ++pixels_written;
+                }
+            }
+        }
+    }
+
+    if (pixels_written > 0) {
+        rt.has_nonzero_data = true;
+        rt.nonzero_bytes += pixels_written * 4u;
+    }
+
+    static uint32_t s_draw_log = 0;
+    if (++s_draw_log <= 10) {
+        std::ostringstream oss;
+        oss << "[HLE-GFX] Rasterize(" << (indexed ? "DrawIndexed" : "Draw")
+            << " count=" << count << " stride=" << stride
+            << " has_mat=" << (has_mat ? "yes" : "no")
+            << " has_col=" << (has_color ? "yes" : "no")
+            << " has_uv=" << (has_uv ? "yes" : "no")
+            << " v0=(" << v0_dbg.sx << "," << v0_dbg.sy << ")"
+            << " v1=(" << v1_dbg.sx << "," << v1_dbg.sy << ")"
+            << " v2=(" << v2_dbg.sx << "," << v2_dbg.sy << ")"
+            << " rgba0=(" << v0_dbg.r << "," << v0_dbg.g << "," << v0_dbg.b << "," << v0_dbg.a << ")"
+            << " px_written=" << pixels_written << ")";
+        Logger::Instance().Log(LogTag::THUNK, oss.str());
+        std::fprintf(stderr, "  %s\n", oss.str().c_str());
+    }
+}
+
 void D3D11Hle::RecordDrawBindingsLocked() {
     if (pipeline_.vs != 0) {
         auto it = shaders_.find(pipeline_.vs);
@@ -1174,6 +1447,7 @@ void D3D11Hle::HandleContextSlot(GuestAddr this_va, uint32_t slot, ThunkCallCont
             pending_frame_.draw_indexed_calls++;
             pending_frame_.total_indices += a1;
             RecordDrawBindingsLocked();
+            RasterizeDrawLocked(true, a1, a2, static_cast<int32_t>(a3));
             return;
         }
         case 13: { // Draw(VertexCount, StartVertex)
@@ -1182,6 +1456,7 @@ void D3D11Hle::HandleContextSlot(GuestAddr this_va, uint32_t slot, ThunkCallCont
             pending_frame_.draw_calls++;
             pending_frame_.total_vertices += a1;
             RecordDrawBindingsLocked();
+            RasterizeDrawLocked(false, a1, a2, 0);
             return;
         }
         case 14: {

@@ -274,6 +274,7 @@ private:
     void HandleFactorySlot(const char* tag, GuestAddr this_va, uint32_t slot, ThunkCallContext& tc);
     void HandleResourceSlot(const char* tag, GuestAddr this_va, uint32_t slot, ThunkCallContext& tc);
     void RecordDrawBindingsLocked();
+    void RasterizeDrawLocked(bool indexed, uint32_t count, uint32_t start, int32_t base_vertex);
     void PerformPresent(SwapChainState& sc, uint32_t sync_interval, uint32_t flags, bool is_present1, GuestAddr lr);
 
     static uint64_t Fnv1a64(const uint8_t* data, size_t len);

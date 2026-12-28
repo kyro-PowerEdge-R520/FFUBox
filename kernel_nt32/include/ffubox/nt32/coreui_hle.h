@@ -60,6 +60,10 @@ private:
         GuestAddr owner_coreui = 0;
         GuestAddr callback_fn = 0;
         GuestAddr callback_ctx = 0;
+        bool is_v15_timer = false;
+        bool armed = false;
+        std::chrono::steady_clock::time_point due_time{};
+        int64_t period_100ns = 0;
     };
 
     struct SharedBuf {

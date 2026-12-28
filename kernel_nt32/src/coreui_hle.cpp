@@ -257,6 +257,40 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
         // Also flush any cross-thread pending messages targeting this ICoreUI.
         CommitAllPendingForTarget(coreui_va);
 
+        // Fire any armed ICoreUI::vtable[15] timers whose due time has elapsed.
+        {
+            const auto now = std::chrono::steady_clock::now();
+            std::vector<QueuedTask> due_tasks;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (auto& kv : timers_) {
+                    RegisteredTimer& t = kv.second;
+                    if (t.is_v15_timer && t.armed && t.owner_coreui == coreui_va &&
+                        t.callback_fn != 0 && now >= t.due_time) {
+                        if (t.period_100ns > 0) {
+                            int64_t p_ms = t.period_100ns / 10000;
+                            if (p_ms < 16) p_ms = 16;
+                            if (p_ms > 500) p_ms = 500;
+                            t.due_time = now + std::chrono::milliseconds(p_ms);
+                        } else {
+                            t.armed = false;
+                        }
+                        QueuedTask qt;
+                        qt.target_coreui = t.owner_coreui;
+                        qt.target_handler_id = 0;
+                        qt.callback_fn = t.callback_fn;
+                        qt.callback_ctx = t.callback_ctx;
+                        qt.buf_va = 0;
+                        qt.msg_size = 0;
+                        due_tasks.push_back(qt);
+                    }
+                }
+            }
+            for (const auto& qt : due_tasks) {
+                EnqueueTask(qt);
+            }
+        }
+
         QueuedTask task{};
         bool have_task = false;
         bool have_tick = false;
@@ -442,6 +476,78 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                             oss << " }" << sample.str();
                             Logger::Instance().Log(LogTag::THUNK, oss.str());
                             std::fprintf(stderr, "  %s\n", oss.str().c_str());
+
+                            // Phase 5C.55: also inspect UIXn.dll g_UISession (+0x1c9968) to see
+                            // exact runtime values of DeviceReady (+0x20), UIHost (+0x54),
+                            // Stage (+0x20), RenderWindow (+0x28), and RootViewItem (+0x44).
+                            GuestAddr uixn_base = 0;
+                            for (const auto& img : kernel_->MappedImages()) {
+                                if (img.name.find("UIXn.dll") != std::string::npos ||
+                                    img.name.find("uixn.dll") != std::string::npos) {
+                                    uixn_base = img.base;
+                                    break;
+                                }
+                            }
+                            if (uixn_base != 0) {
+                                uint32_t app = 0;
+                                arena_->ReadValue(uixn_base + 0x1c9968u, app);
+                                uint8_t dev_ready = 0, d30 = 0, d38 = 0, d40 = 0;
+                                uint32_t uihost = 0, stage = 0, rw = 0, root_vi = 0;
+                                uint8_t uh2d = 0, uh71 = 0, uh72 = 0;
+                                uint32_t st24 = 0, rw_w = 0, rw_h = 0, vi3c = 0, vi40 = 0, vi4c = 0;
+                                uint8_t st28 = 0, rwc9 = 0, rwcf = 0, rwd0 = 0, rwd1 = 0;
+                                if (app != 0) {
+                                    arena_->ReadValue(app + 0x20, dev_ready);
+                                    arena_->ReadValue(app + 0x30, d30);
+                                    arena_->ReadValue(app + 0x38, d38);
+                                    arena_->ReadValue(app + 0x40, d40);
+                                    arena_->ReadValue(app + 0x54, uihost);
+                                }
+                                if (uihost != 0) {
+                                    arena_->ReadValue(uihost + 0x20, stage);
+                                    arena_->ReadValue(uihost + 0x28, rw);
+                                    arena_->ReadValue(uihost + 0x2d, uh2d);
+                                    arena_->ReadValue(uihost + 0x71, uh71);
+                                    arena_->ReadValue(uihost + 0x72, uh72);
+                                }
+                                if (stage != 0) {
+                                    arena_->ReadValue(stage + 0x24, st24);
+                                    arena_->ReadValue(stage + 0x28, st28);
+                                    arena_->ReadValue(stage + 0x44, root_vi);
+                                }
+                                if (rw != 0) {
+                                    arena_->ReadValue(rw + 0xa0, rw_w);
+                                    arena_->ReadValue(rw + 0xa4, rw_h);
+                                    arena_->ReadValue(rw + 0xc9, rwc9);
+                                    arena_->ReadValue(rw + 0xcf, rwcf);
+                                    arena_->ReadValue(rw + 0xd0, rwd0);
+                                    arena_->ReadValue(rw + 0xd1, rwd1);
+                                }
+                                if (root_vi != 0) {
+                                    arena_->ReadValue(root_vi + 0x3c, vi3c);
+                                    arena_->ReadValue(root_vi + 0x40, vi40);
+                                    arena_->ReadValue(root_vi + 0x4c, vi4c);
+                                }
+                                std::ostringstream uoss;
+                                uoss << "[HLE-DISPATCH] Tick #500 UIXn app=0x" << std::hex << app
+                                     << " devReady=" << std::dec << static_cast<uint32_t>(dev_ready)
+                                     << " dirty(30/38/40)=" << static_cast<uint32_t>(d30) << "/"
+                                     << static_cast<uint32_t>(d38) << "/" << static_cast<uint32_t>(d40)
+                                     << " uihost=0x" << std::hex << uihost
+                                     << " (2d/71/72=" << std::dec << static_cast<uint32_t>(uh2d) << "/"
+                                     << static_cast<uint32_t>(uh71) << "/" << static_cast<uint32_t>(uh72) << ")"
+                                     << " rw=0x" << std::hex << rw
+                                     << " (" << std::dec << rw_w << "x" << rw_h
+                                     << " c9/cf/d0/d1=" << static_cast<uint32_t>(rwc9) << "/"
+                                     << static_cast<uint32_t>(rwcf) << "/" << static_cast<uint32_t>(rwd0)
+                                     << "/" << static_cast<uint32_t>(rwd1) << ")"
+                                     << " stage=0x" << std::hex << stage
+                                     << " (24=0x" << st24 << " 28=" << std::dec << static_cast<uint32_t>(st28)
+                                     << " rootVI=0x" << std::hex << root_vi
+                                     << " vi3c/40/4c=0x" << vi3c << "/0x" << vi40 << "/0x" << vi4c << ")";
+                                Logger::Instance().Log(LogTag::THUNK, uoss.str());
+                                std::fprintf(stderr, "  %s\n", uoss.str().c_str());
+                            }
                         }
                     }
                 }
@@ -700,11 +806,18 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         }
         if (slot == 15) {
             // ICoreUI::vtable[15](this, callback_fn, callback_ctx, &out_timer_obj)
-            // Returns a COM timer/registration object (UIXn.dll+0x1c506 calls out_obj->vtable[6]).
+            // Returns a COM ICoreUITimer object:
+            //   vtable[4](int64_t dueTime, int64_t period) = Start
+            //   vtable[6]()                                = Cancel/Stop
             const GuestAddr fake_timer = MakeFakeComObject("ICoreUITimer", 16);
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                timers_[fake_timer] = RegisteredTimer{this_va, a1, a2};
+                RegisteredTimer rt{};
+                rt.owner_coreui = this_va;
+                rt.callback_fn = a1;
+                rt.callback_ctx = a2;
+                rt.is_v15_timer = true;
+                timers_[fake_timer] = rt;
             }
             if (a3 != 0) tc.Arena().WriteValue(a3, fake_timer);
             std::ostringstream oss;
@@ -1731,19 +1844,94 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
     }
 
     const bool is_timer = (std::strcmp(tag, "ICoreUITimer") == 0);
-    if (is_timer && slot == 6) {
-        // ICoreUITimer::vtable[6](this, bool enable)
-        if (a1 != 0) {
-            RegisteredTimer t{};
-            bool found = false;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                auto it = timers_.find(this_va);
-                if (it != timers_.end()) {
-                    t = it->second;
-                    found = true;
+    if (is_timer && slot == 4) {
+        // Two interfaces share the "ICoreUITimer" tag:
+        // 1) ICoreUI::vtable[15] timer (is_v15_timer == true):
+        //    vtable[4](this, [r1 pad], int64_t dueTime [r2:r3], int64_t period [sp+0:sp+4]) = Start
+        // 2) ICoreUI::vtable[9] deferred-work event (is_v15_timer == false):
+        //    vtable[4](this, uint32_t priority) = SetPriority / Arm (UIXn.dll+0x1cd82 passes 1..4
+        //    to arm the RenderSession DeviceReady work queue 0x40000402, 0 to disarm).
+        bool is_v15 = false;
+        bool found = false;
+        RegisteredTimer snap{};
+        int64_t delay_ms = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = timers_.find(this_va);
+            if (it != timers_.end()) {
+                found = true;
+                is_v15 = it->second.is_v15_timer;
+                if (is_v15) {
+                    const uint64_t due_raw =
+                        static_cast<uint64_t>(a2) | (static_cast<uint64_t>(a3) << 32);
+                    const int64_t due_100ns = static_cast<int64_t>(due_raw);
+                    const uint64_t period_raw =
+                        static_cast<uint64_t>(tc.ReadArgU32(4)) |
+                        (static_cast<uint64_t>(tc.ReadArgU32(5)) << 32);
+                    const int64_t period_100ns = static_cast<int64_t>(period_raw);
+                    int64_t abs_due = (due_100ns < 0) ? -due_100ns : due_100ns;
+                    delay_ms = abs_due / 10000;
+                    if (delay_ms < 1) delay_ms = 1;
+                    if (delay_ms > 500) delay_ms = 500;
+                    it->second.armed = true;
+                    it->second.due_time =
+                        std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms);
+                    it->second.period_100ns = period_100ns;
                 }
+                snap = it->second;
             }
+        }
+        if (found && is_v15 && count <= 20) {
+            std::ostringstream oss;
+            oss << "[HLE-COM]   -> ICoreUITimer::vtable[4] Start timer=0x" << std::hex << this_va
+                << " owner=0x" << snap.owner_coreui
+                << " fn=" << kernel_->SymbolizeAddress(snap.callback_fn)
+                << " ctx=0x" << snap.callback_ctx
+                << " delay_ms=" << std::dec << delay_ms;
+            Logger::Instance().Log(LogTag::THUNK, oss.str());
+            std::fprintf(stderr, "  %s\n", oss.str().c_str());
+        } else if (found && !is_v15 && a1 != 0 && snap.callback_fn != 0) {
+            QueuedTask task;
+            task.target_coreui = snap.owner_coreui;
+            task.target_handler_id = 0;
+            task.callback_fn = snap.callback_fn;
+            task.callback_ctx = snap.callback_ctx;
+            task.buf_va = 0;
+            task.msg_size = 0;
+            EnqueueTask(task);
+            if (count <= 20) {
+                std::ostringstream oss;
+                oss << "[HLE-COM]   -> ICoreUITimer::vtable[4] armed v9-event=0x" << std::hex << this_va
+                    << " prio=" << std::dec << a1
+                    << " owner=0x" << std::hex << snap.owner_coreui
+                    << " fn=" << kernel_->SymbolizeAddress(snap.callback_fn)
+                    << " ctx=0x" << snap.callback_ctx;
+                Logger::Instance().Log(LogTag::THUNK, oss.str());
+                std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            }
+        }
+        tc.SetReturnU32(S_OK);
+        return;
+    }
+    if (is_timer && slot == 6) {
+        // For vtable[15] timers: vtable[6]() is Cancel/Stop (disarm).
+        // For vtable[9] events:  vtable[6](this, bool enable) arms the callback.
+        RegisteredTimer t{};
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = timers_.find(this_va);
+            if (it != timers_.end()) {
+                if (it->second.is_v15_timer) {
+                    it->second.armed = false;
+                    tc.SetReturnU32(S_OK);
+                    return;
+                }
+                t = it->second;
+                found = true;
+            }
+        }
+        if (a1 != 0) {
             if (found && t.callback_fn != 0) {
                 QueuedTask task;
                 task.target_coreui = t.owner_coreui;
