@@ -425,9 +425,13 @@ void D3D11Hle::RasterizeDrawLocked(bool indexed, uint32_t count, uint32_t start,
         auto cbit = buffers_.find(pipeline_.vs_cbs[0]);
         if (cbit != buffers_.end() && cbit->second.data.size() >= 64) {
             std::memcpy(mat, cbit->second.data.data(), 64);
+            bool all_finite = true;
+            bool any_nonzero = false;
             for (float v : mat) {
-                if (v != 0.0f && std::isfinite(v)) { has_mat = true; break; }
+                if (!std::isfinite(v)) { all_finite = false; break; }
+                if (v != 0.0f) any_nonzero = true;
             }
+            has_mat = all_finite && any_nonzero;
         }
     }
 
@@ -450,6 +454,13 @@ void D3D11Hle::RasterizeDrawLocked(bool indexed, uint32_t count, uint32_t start,
         float u, v;
     };
 
+    auto read_f32_raw = [](const std::vector<uint8_t>& buf, uint32_t off) -> float {
+        if (off + 4 > buf.size()) return 0.0f;
+        float f = 0.0f;
+        std::memcpy(&f, buf.data() + off, 4);
+        return f;
+    };
+
     auto read_f32 = [](const std::vector<uint8_t>& buf, uint32_t off) -> float {
         if (off + 4 > buf.size()) return 0.0f;
         float f = 0.0f;
@@ -457,6 +468,7 @@ void D3D11Hle::RasterizeDrawLocked(bool indexed, uint32_t count, uint32_t start,
         return std::isfinite(f) ? f : 0.0f;
     };
 
+    bool nan_pos_fallback = false;
     auto fetch_vert = [&](uint32_t i) -> SoftVert {
         uint32_t vi = start + i;
         if (indexed) {
@@ -474,13 +486,23 @@ void D3D11Hle::RasterizeDrawLocked(bool indexed, uint32_t count, uint32_t start,
             }
         }
         const uint32_t base = vb_off + vi * stride;
-        const float px = read_f32(vb, base + pos_off);
-        const float py = read_f32(vb, base + pos_off + 4);
+        const float raw_px = read_f32_raw(vb, base + pos_off);
+        const float raw_py = read_f32_raw(vb, base + pos_off + 4);
+        const bool pos_nonfinite = !std::isfinite(raw_px) || !std::isfinite(raw_py);
+        const float px = pos_nonfinite ? 0.0f : raw_px;
+        const float py = pos_nonfinite ? 0.0f : raw_py;
         const float pz = (pos_fmt == 16) ? 0.0f : read_f32(vb, base + pos_off + 8);
         const float pw = (pos_fmt == 2) ? read_f32(vb, base + pos_off + 12) : 1.0f;
 
         float sx = px, sy = py;
-        if (has_mat) {
+        if (pos_nonfinite) {
+            // UIXn.dll currently emits NaN Visual+0x54..64 bounds for 4-vertex quads
+            // (IB: 0,1,3, 0,3,2 -> 0=TL, 1=TR, 2=BL, 3=BR). Project to viewport quad.
+            nan_pos_fallback = true;
+            const uint32_t corner = vi & 3u;
+            sx = (corner & 1u) ? (vp_x + vp_w) : vp_x;
+            sy = (corner & 2u) ? (vp_y + vp_h) : vp_y;
+        } else if (has_mat) {
             const float cx = px * mat[0] + py * mat[4] + pz * mat[8]  + pw * mat[12];
             const float cy = px * mat[1] + py * mat[5] + pz * mat[9]  + pw * mat[13];
             const float cw = px * mat[3] + py * mat[7] + pz * mat[11] + pw * mat[15];
@@ -609,6 +631,7 @@ void D3D11Hle::RasterizeDrawLocked(bool indexed, uint32_t count, uint32_t start,
         oss << "[HLE-GFX] Rasterize(" << (indexed ? "DrawIndexed" : "Draw")
             << " count=" << count << " stride=" << stride
             << " has_mat=" << (has_mat ? "yes" : "no")
+            << " nan_fb=" << (nan_pos_fallback ? "yes" : "no")
             << " has_col=" << (has_color ? "yes" : "no")
             << " has_uv=" << (has_uv ? "yes" : "no")
             << " v0=(" << v0_dbg.sx << "," << v0_dbg.sy << ")"

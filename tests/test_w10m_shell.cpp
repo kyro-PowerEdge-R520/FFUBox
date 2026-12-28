@@ -187,6 +187,8 @@ ProbeResult RunShellBinaryProbe(const std::string& label,
     std::atomic<uint32_t> cb_last_w{0};
     std::atomic<uint32_t> cb_last_h{0};
     std::atomic<uint64_t> cb_last_nonzero_px{0};
+    std::atomic<uint32_t> cb_sample_bgra{0};
+    std::atomic<bool> cb_frame_dumped{false};
     const bool use_coreui_hle = (label == "starthost");
     if (use_coreui_hle) {
         if (!coreui_hle.Install(kernel, arena, thunks)) {
@@ -208,6 +210,28 @@ ProbeResult RunShellBinaryProbe(const std::string& label,
                 if (p32[i] != 0) ++nz;
             }
             cb_last_nonzero_px.store(nz, std::memory_order_release);
+            if (nz > 0 && w > 0 && h > 0) {
+                const size_t center = (static_cast<size_t>(h / 2) * w + (w / 2)) * 4u;
+                uint32_t sample = 0;
+                std::memcpy(&sample, bgra + center, 4);
+                cb_sample_bgra.store(sample, std::memory_order_release);
+                if (!cb_frame_dumped.exchange(true, std::memory_order_acq_rel)) {
+                    if (FILE* f = std::fopen("/tmp/ffubox_starthost_frame.ppm", "wb")) {
+                        std::fprintf(f, "P6\n%u %u\n255\n", w, h);
+                        std::vector<uint8_t> rgb(static_cast<size_t>(w) * 3u);
+                        for (uint32_t y = 0; y < h; ++y) {
+                            const uint8_t* src = bgra + static_cast<size_t>(y) * w * 4u;
+                            for (uint32_t x = 0; x < w; ++x) {
+                                rgb[x * 3 + 0] = src[x * 4 + 2];
+                                rgb[x * 3 + 1] = src[x * 4 + 1];
+                                rgb[x * 3 + 2] = src[x * 4 + 0];
+                            }
+                            std::fwrite(rgb.data(), 1, rgb.size(), f);
+                        }
+                        std::fclose(f);
+                    }
+                }
+            }
         });
     }
 
@@ -398,8 +422,14 @@ ProbeResult RunShellBinaryProbe(const std::string& label,
                   << "  Present count     : " << d3d.present_count
                   << " (callback=" << cb_present_count.load()
                   << ", " << cb_last_w.load() << "x" << cb_last_h.load()
-                  << ", nonzero_px=" << cb_last_nonzero_px.load() << ")\n"
-                  << "  ClearRTV calls    : " << d3d.clear_rtv_calls << "\n"
+                  << ", nonzero_px=" << cb_last_nonzero_px.load() << ")\n";
+        if (cb_frame_dumped.load(std::memory_order_acquire)) {
+            const uint32_t s = cb_sample_bgra.load(std::memory_order_acquire);
+            std::cout << "  Sample center RGBA: (" << ((s >> 16) & 0xFF) << ", "
+                      << ((s >> 8) & 0xFF) << ", " << (s & 0xFF) << ", "
+                      << ((s >> 24) & 0xFF) << ") -> /tmp/ffubox_starthost_frame.ppm\n";
+        }
+        std::cout << "  ClearRTV calls    : " << d3d.clear_rtv_calls << "\n"
                   << "  Draw calls        : " << d3d.draw_calls << "\n"
                   << "  DrawIndexed calls : " << d3d.draw_indexed_calls << "\n"
                   << "  Buffers created   : " << d3d.buffers_created << "\n"

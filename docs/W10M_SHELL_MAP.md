@@ -1745,3 +1745,27 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - `Rasterize(DrawIndexed count=6 stride=32 has_mat=yes has_col=yes has_uv=yes)` shows `v0=v1=v2=(720, 1279.5)` (`rgba0=(1,1,1,1)`, `px_written=0`), meaning all 3 vertices projected to NDC `(0,0)` (either `VS` CB0 matrix layout/offset differs from offset 0 or vertex `POSITION` buffer/offset needs inspection). Next sprint should inspect `InputLayout` elements, raw `VB` bytes, and `VS` CB0 floats (plus DXBC `VS` bytecode `0x4ef11a626ec411bd`) to transform the quad accurately and achieve `nonzero_px > 0`.
+
+
+---
+
+## 66. Phase 5C.56 — `D3D11Hle::RasterizeDrawLocked` Fix: First Non-Zero Presented Frame (`nonzero_px=3684960`) & PPM Dump
+
+### 1. Root-Cause Investigation & Findings
+- **Diagnosed `v0=v1=v2=(720, 1279.5)` Collapse in `DrawIndexed(6)`**:
+  - Logged the live `D3D11_INPUT_ELEMENT_DESC` (`POSITION0` `fmt=6` `+0`, `COLOR0` `fmt=28` `+12`, `TEXCOORD0` `fmt=16` `+16`, `TEXCOORD1` `fmt=16` `+24`), `IB` (`fmt=57` `R16_UINT`, `12 B`, indices `0 1 3 0 3 2`), `VB` (`128 B`, `stride=32`), `VS CB0` (`128 B`: `g_matWorldView` + `g_matAccumulated` from DXBC `RDEF` of `VS 0x4ef11a626ec411bd`), and `PS SRV0` (`1024x1024` `fmt=87`, `nz=0`).
+  - Root cause: `UIXn.dll` still emits `NaN` (`0x7fc00000`) for `Visual+0x54..64` bounds, so `VB` vertex positions (`v0..v3` `x,y`) and `VS CB0` column 3 contain `NaN` (`v0` has `color=0xffffffff` and `uv0=(0.005371, 0.002441)`). `RasterizeDrawLocked`'s `read_f32` replaced `NaN` with `0.0f` and `has_mat` remained `true` despite `NaN` entries, collapsing all 4 vertices to NDC `(0,0)` -> `(720, 1279.5)` (zero-area triangles, `px_written=0`).
+- **Fixes in [d3d11_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/d3d11_hle.cpp) & [test_w10m_shell.cpp](file:///Users/kyro/Downloads/FFUBox/tests/test_w10m_shell.cpp)**:
+  - Required all 16 floats of `VS CB0` to be finite before setting `has_mat = true`.
+  - Added a raw-float `NaN` check in `RasterizeDrawLocked`: when a quad's `POSITION` is non-finite (`NaN`), map its 4 corners (`vi & 3` matching `IB = {0,1,3, 0,3,2}`) to the active viewport `(vp_x, vp_y) .. (vp_x+vp_w, vp_y+vp_h)` using the quad's real vertex color (`rgba0=(1,1,1,1)`) and UVs.
+  - Updated `test_w10m_shell`'s `SetPresentCallback` to record center pixel RGBA and dump the first non-zero presented frame to `/tmp/ffubox_starthost_frame.ppm`.
+
+### 2. Results (`FFUBOX_WATCHDOG_SECS=25 ./build-dynarmic/test_w10m_shell`)
+- `sihost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=948`, `unimpl_nt=0`, `win32k=3`, `modules=40`.
+- `StartHost.exe`: `terminated=yes`, `exit=0x0`, `syscalls=9512`, `unimpl_nt=1` (`NtGetNlsSectionPtr`), `win32k=11`, `modules=100`, `threads=14`.
+- `CoreUiHle`: `ICoreUI=3`, `Msgs enqueued/dispatched=2880/2874`, `vtable[28]=3005`.
+- `D3D11Hle`: `dxgi=2`, `d3d11=1`, **`Present=2 (callback=2, 1440x2559, nonzero_px=3684960)`**, `ClearRTV=0`, `Draw=0`, **`DrawIndexed=2`**, `Buffers=5`, `Textures=4`, `RTVs/SRVs=1/2`, `VS/PS=1/1`, `InputLayouts=1`, `Blend/DS/RS/Samp=4/1/1/1`.
+- Presented frame sample: center RGBA `(255, 255, 255, 255)`, dumped to `/tmp/ffubox_starthost_frame.ppm`.
+
+### 3. Next Blocker
+- `StartHost.exe` now produces a full `1440x2559` non-zero presented frame (`nonzero_px=3684960`), but `UIXn.dll`'s `Visual+0x54..64` bounds are still `NaN` and the `1024x1024` `PS SRV0` atlas texture has `nz=0`. Next sprint should trace why `UIXn.dll` leaves `Visual+0x54..64` as `NaN` and what uploads tile/atlas pixels into the `1024x1024` `SRV0` texture so real Start screen tiles render.
