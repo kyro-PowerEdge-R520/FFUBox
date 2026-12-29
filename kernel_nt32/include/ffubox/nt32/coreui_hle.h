@@ -80,10 +80,17 @@ private:
         uint32_t msg_size = 0;
     };
 
+    struct RegisteredWaitHandle {
+        uint32_t handle = 0;
+        GuestAddr callback_fn = 0;
+        GuestAddr callback_ctx = 0;
+    };
+
     struct CoreUiQueue {
         std::mutex mutex;
         std::condition_variable cv;
         std::deque<QueuedTask> tasks;
+        std::vector<RegisteredWaitHandle> wait_handles;
         uint64_t dispatched = 0;
         bool quit_requested = false;
         GuestAddr tick_fn = 0;

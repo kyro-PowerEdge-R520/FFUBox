@@ -468,6 +468,50 @@ uint32_t Nt32Kernel::CreateSyntheticEvent(bool manual_reset, bool initial_state)
     return AllocHandle(std::move(ev));
 }
 
+uint32_t Nt32Kernel::DuplicateSyntheticHandle(uint32_t handle) {
+    auto obj = LookupHandle(handle);
+    if (!obj) return 0;
+    return AllocHandlePtr(std::move(obj));
+}
+
+bool Nt32Kernel::SignalSyntheticEvent(uint32_t handle) {
+    auto obj = LookupHandle(handle);
+    if (!obj) return false;
+    {
+        std::lock_guard<std::mutex> lock(wait_mutex_);
+        if (obj->kind == KernelHandleObject::Kind::Event) {
+            obj->signaled = true;
+        } else if (obj->kind == KernelHandleObject::Kind::Semaphore) {
+            if (obj->sem_count < obj->sem_max) {
+                ++obj->sem_count;
+            }
+        } else {
+            return false;
+        }
+    }
+    wait_cv_.notify_all();
+    return true;
+}
+
+bool Nt32Kernel::TryConsumeSignaledEvent(uint32_t handle) {
+    auto obj = LookupHandle(handle);
+    if (!obj) return false;
+    std::lock_guard<std::mutex> lock(wait_mutex_);
+    if (obj->kind == KernelHandleObject::Kind::Event) {
+        if (!obj->signaled) return false;
+        if (!obj->manual_reset) {
+            obj->signaled = false;
+        }
+        return true;
+    }
+    if (obj->kind == KernelHandleObject::Kind::Semaphore) {
+        if (obj->sem_count <= 0) return false;
+        --obj->sem_count;
+        return true;
+    }
+    return false;
+}
+
 int64_t Nt32Kernel::QueryQpcTicks() const {
     static const auto t0 = std::chrono::steady_clock::now();
     const auto now = std::chrono::steady_clock::now();

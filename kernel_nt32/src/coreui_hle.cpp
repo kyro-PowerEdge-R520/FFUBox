@@ -291,6 +291,29 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
             }
         }
 
+        // Dispatch any signaled waitable handles registered via ICoreUI::vtable[33]
+        // (e.g. DXGI IDXGISwapChain2::GetFrameLatencyWaitableObject completion).
+        {
+            std::vector<RegisteredWaitHandle> handles_copy;
+            {
+                std::lock_guard<std::mutex> qlock(q->mutex);
+                handles_copy = q->wait_handles;
+            }
+            for (const auto& wh : handles_copy) {
+                if (wh.handle != 0 && wh.callback_fn != 0 &&
+                    kernel_->TryConsumeSignaledEvent(wh.handle)) {
+                    QueuedTask qt;
+                    qt.target_coreui = coreui_va;
+                    qt.target_handler_id = 0;
+                    qt.callback_fn = wh.callback_fn;
+                    qt.callback_ctx = wh.callback_ctx;
+                    qt.buf_va = 0;          // r1 = status (WAIT_OBJECT_0)
+                    qt.msg_size = wh.handle; // r2 = handle
+                    EnqueueTask(qt);
+                }
+            }
+        }
+
         QueuedTask task{};
         bool have_task = false;
         bool have_tick = false;
@@ -415,27 +438,15 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                             Logger::Instance().Log(LogTag::THUNK, oss.str());
                             std::fprintf(stderr, "  %s\n", oss.str().c_str());
                         } else if (r1_14_4c > 0 && r3_444 != 0 &&
-                                   ((dirty4c & 0x1u) == 0 || r1_14_4c != s_last_r1_14_4c ||
-                                    tick_num == 140 || tick_num == 200)) {
+                                   ((dirty4c & 0x1u) == 0 || r1_14_4c != s_last_r1_14_4c)) {
                             s_last_r1_14_4c = r1_14_4c;
                             arena_->WriteValue(r3_444 + 0x4c, static_cast<uint8_t>(dirty4c | 0x1u));
                             if ((f440 & 0x18u) != 0x18u) {
                                 arena_->WriteValue(r6 + 0x440, static_cast<uint8_t>(f440 | 0x18u));
                             }
-                            uint32_t f434_ptr = 0;
-                            uint8_t f442_val = 0, f434_58_val = 0;
-                            arena_->ReadValue(r6 + 0x442, f442_val);
-                            arena_->ReadValue(r6 + 0x434, f434_ptr);
-                            if (f442_val == 0 && f434_ptr != 0) {
-                                arena_->ReadValue(f434_ptr + 0x58, f434_58_val);
-                                if (f434_58_val != 0) {
-                                    arena_->WriteValue(f434_ptr + 0x58, static_cast<uint8_t>(0));
-                                }
-                            }
                             std::ostringstream oss;
                             oss << "[HLE-DISPATCH] Tick #" << std::dec << tick_num
-                                << " marked r3_444 dirty (r1_14_4c=" << r1_14_4c
-                                << " f434_58=" << static_cast<uint32_t>(f434_58_val) << "->0)";
+                                << " marked r3_444 dirty (r1_14_4c=" << r1_14_4c << ")";
                             Logger::Instance().Log(LogTag::THUNK, oss.str());
                             std::fprintf(stderr, "  %s\n", oss.str().c_str());
                         } else if (tick_num == 500 && r1_14 != 0 && r3_444 != 0) {
@@ -1077,6 +1088,47 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
                 << " deadline=0x" << deadline_va;
             Logger::Instance().Log(LogTag::THUNK, oss.str());
             std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 33) {
+            // ICoreUI::vtable[33](this, handle, callback_fn, callback_ctx) -> Register waitable handle.
+            auto q = GetOrCreateQueue(this_va);
+            if (a1 != 0 && a2 != 0) {
+                std::lock_guard<std::mutex> qlock(q->mutex);
+                bool replaced = false;
+                for (auto& wh : q->wait_handles) {
+                    if (wh.handle == a1) {
+                        wh.callback_fn = a2 & ~1u;
+                        wh.callback_ctx = a3;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced) {
+                    q->wait_handles.push_back(RegisteredWaitHandle{a1, a2 & ~1u, a3});
+                }
+                q->cv.notify_one();
+            }
+            std::ostringstream oss;
+            oss << "[HLE-COM]   -> vtable[33] registered wait handle=0x" << std::hex << a1
+                << " fn=" << kernel_->SymbolizeAddress(a2)
+                << " ctx=0x" << a3;
+            Logger::Instance().Log(LogTag::THUNK, oss.str());
+            std::fprintf(stderr, "  %s\n", oss.str().c_str());
+            tc.SetReturnU32(S_OK);
+            return;
+        }
+        if (slot == 34) {
+            // ICoreUI::vtable[34](this, handle) -> Unregister waitable handle.
+            auto q = GetOrCreateQueue(this_va);
+            if (a1 != 0) {
+                std::lock_guard<std::mutex> qlock(q->mutex);
+                auto& whs = q->wait_handles;
+                whs.erase(std::remove_if(whs.begin(), whs.end(),
+                                         [a1](const RegisteredWaitHandle& wh) { return wh.handle == a1; }),
+                          whs.end());
+            }
             tc.SetReturnU32(S_OK);
             return;
         }

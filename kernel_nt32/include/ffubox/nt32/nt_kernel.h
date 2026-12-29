@@ -181,6 +181,9 @@ public:
     void SetConsoleHandle(GuestAddr handle);
     void SetProcessCommandLine(const std::string& image_path, const std::string& cmd_line);
     uint32_t CreateSyntheticEvent(bool manual_reset, bool initial_state);
+    uint32_t DuplicateSyntheticHandle(uint32_t handle);
+    bool SignalSyntheticEvent(uint32_t handle);
+    bool TryConsumeSignaledEvent(uint32_t handle);
     int64_t QueryQpcTicks() const;
 
     void RegisterSyscall(const std::string& name, NtSyscallHandler handler);

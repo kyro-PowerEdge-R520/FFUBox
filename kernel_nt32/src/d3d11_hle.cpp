@@ -262,7 +262,7 @@ GuestAddr D3D11Hle::CreateSwapChainObject(GuestAddr device_va,
 
     const GuestAddr sc_va = AllocComObject("IDXGISwapChain", 48);
     const GuestAddr bb_va = AllocComObject("ID3D11Texture2D", 48);
-    const uint32_t wait_event = kernel_->CreateSyntheticEvent(/*manual_reset=*/true, /*initial_state=*/true);
+    const uint32_t wait_event = kernel_->CreateSyntheticEvent(/*manual_reset=*/false, /*initial_state=*/true);
 
     Texture2DResource bb;
     bb.width = w;
@@ -766,6 +766,10 @@ void D3D11Hle::PerformPresent(SwapChainState& sc,
                 bb_h = tit->second.height;
             }
         }
+    }
+
+    if (sc.waitable_event_handle != 0) {
+        kernel_->SignalSyntheticEvent(sc.waitable_event_handle);
     }
 
     if (summary.present_index <= 10 || (summary.present_index % 60) == 0) {
@@ -2056,21 +2060,24 @@ void D3D11Hle::HandleSwapChainSlot(const char* /*tag*/, GuestAddr this_va, uint3
     }
     if (slot == 33) {
         // IDXGISwapChain2::GetFrameLatencyWaitableObject(this)
-        uint32_t h = 0;
+        // Caller owns the returned handle and may CloseHandle() it after duplicating;
+        // keep sc.waitable_event_handle alive internally and return a duplicate.
+        uint32_t internal_h = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             auto it = swapchains_.find(this_va);
             if (it != swapchains_.end()) {
                 if (it->second.waitable_event_handle == 0) {
-                    it->second.waitable_event_handle = kernel_->CreateSyntheticEvent(true, true);
+                    it->second.waitable_event_handle = kernel_->CreateSyntheticEvent(false, true);
                 }
-                h = it->second.waitable_event_handle;
+                internal_h = it->second.waitable_event_handle;
             }
         }
-        if (h == 0) {
-            h = kernel_->CreateSyntheticEvent(true, true);
+        uint32_t ret_h = (internal_h != 0) ? kernel_->DuplicateSyntheticHandle(internal_h) : 0;
+        if (ret_h == 0) {
+            ret_h = kernel_->CreateSyntheticEvent(false, true);
         }
-        tc.SetReturnU32(h);
+        tc.SetReturnU32(ret_h);
         return;
     }
 
