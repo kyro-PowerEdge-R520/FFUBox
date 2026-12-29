@@ -1889,3 +1889,20 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - All 4 scaled colored Start tiles now render with crisp Segoe UI `dwrite.dll` labels at 400% DPI. Next sprint can wire `ANativeWindow` / Vulkan surface presentation in `core/src/jni_bridge.cpp`, load PNG tile icons via WIC (`windowscodecs.dll` / `ms-appx:///`), and route touch/pointer input into `StartHost.exe`.
+
+
+---
+
+## 72. Phase 5C.63 — Android `ANativeWindow` / `SurfaceView` Live W10M Shell Bridge & `v0.11` Release
+
+### 1. Implementation
+- **JNI `ANativeWindow` Display Bridge** ([jni_bridge.cpp](file:///Users/kyro/Downloads/FFUBox/core/src/jni_bridge.cpp)):
+  - Added mutex-guarded `ANativeWindow*` lifecycle (`nativeSetSurface(Surface?)`), `ANativeWindow_setBuffersGeometry(w, h, WINDOW_FORMAT_RGBA_8888)`, and `ANativeWindow_lock` / stride-aware `BGRA -> RGBA` row copy / `ANativeWindow_unlockAndPost` inside `D3D11Hle::SetPresentCallback`.
+  - Added `nativeStartW10mShell(profileDir, enableFastmem)`, `nativeStopShell()`, and `nativeGetShellFrameCount()` to boot `sihost.exe` + `StartHost.exe` with `CoreUiHle` + `D3D11Hle` on a background thread and unwind cleanly on stop/background/rotation.
+- **Android `SurfaceView` + Boot W10M Shell UI** ([NativeBridge.kt](file:///Users/kyro/Downloads/FFUBox/android/app/src/main/java/org/ffubox/app/NativeBridge.kt), [FFUBoxApp.kt](file:///Users/kyro/Downloads/FFUBox/android/app/src/main/java/org/ffubox/app/ui/FFUBoxApp.kt), [build.gradle.kts](file:///Users/kyro/Downloads/FFUBox/android/app/build.gradle.kts)):
+  - Added a "Boot W10M Shell (StartHost.exe)" Metro Live Tile in `StartPivot` opening a full-screen 9:16 `SurfaceView` (`W10mShellDialog`) with live frame counter HUD, toggleable diagnostic log overlay, and safe `DisposableEffect` / `surfaceDestroyed` teardown.
+  - Bumped Android app to `versionName = "0.11"`, `versionCode = 3`, rebuilt `build-android-arm64` (`libffubox_{core,nt32,ce7,jni}.so`), staged into `android/app/src/main/jniLibs/arm64-v8a/`, and built `FFUBox-v0.11-arm64-v8a-debug.apk`.
+
+### 2. Verification
+- Desktop `scripts/check_shell.sh` (`faults=0`, `Present >= 200`, `DrawIndexed >= 200`, `unique_rgb_colors=70`) and all 4 regressions (`test_phase0_phase1` & `test_real_ntdll`, `FASTMEM=0/1`) verified green.
+- Android `build-android-arm64` + `./gradlew assembleDebug` succeeded cleanly; published `v0.11` to GitHub Releases.

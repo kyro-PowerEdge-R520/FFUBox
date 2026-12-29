@@ -1,6 +1,8 @@
 #include "ffubox/guest_arena.h"
 #include "ffubox/logger.h"
 #include "ffubox/nt32/apiset.h"
+#include "ffubox/nt32/coreui_hle.h"
+#include "ffubox/nt32/d3d11_hle.h"
 #include "ffubox/nt32/nt_kernel.h"
 #include "ffubox/nt32/pe_loader.h"
 #include "ffubox/nt32/ssn_extractor.h"
@@ -10,20 +12,76 @@
 #include "ffubox/tier_detect.h"
 
 #ifdef __ANDROID__
+#include <android/native_window.h>
+#include <android/native_window_jni.h>
 #include <jni.h>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <strings.h>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 namespace {
 
 std::mutex g_exec_mutex;
+std::mutex g_surface_mutex;
+ANativeWindow* g_native_window = nullptr;
+uint32_t g_window_geom_w = 0;
+uint32_t g_window_geom_h = 0;
+
+std::mutex g_shell_ctl_mutex;
+std::atomic<bool> g_shell_stop_requested{false};
+std::atomic<bool> g_shell_running{false};
+std::atomic<uint32_t> g_shell_frame_count{0};
+ffubox::nt32::Nt32Kernel* g_active_shell_kernel = nullptr;
+ffubox::nt32::CoreUiHle* g_active_shell_coreui = nullptr;
+
+void BlitBgraToNativeWindow(const uint8_t* bgra, uint32_t w, uint32_t h) {
+    if (!bgra || w == 0 || h == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_surface_mutex);
+    if (!g_native_window) {
+        return;
+    }
+    if (g_window_geom_w != w || g_window_geom_h != h) {
+        if (ANativeWindow_setBuffersGeometry(
+                g_native_window,
+                static_cast<int32_t>(w),
+                static_cast<int32_t>(h),
+                WINDOW_FORMAT_RGBA_8888) == 0) {
+            g_window_geom_w = w;
+            g_window_geom_h = h;
+        }
+    }
+    ANativeWindow_Buffer buf{};
+    if (ANativeWindow_lock(g_native_window, &buf, nullptr) != 0 || !buf.bits) {
+        return;
+    }
+    const uint32_t copy_w = std::min(w, static_cast<uint32_t>(buf.width > 0 ? buf.width : 0));
+    const uint32_t copy_h = std::min(h, static_cast<uint32_t>(buf.height > 0 ? buf.height : 0));
+    uint8_t* dst_base = static_cast<uint8_t*>(buf.bits);
+    const size_t dst_stride_bytes = static_cast<size_t>(buf.stride) * 4u;
+    for (uint32_t y = 0; y < copy_h; ++y) {
+        const uint8_t* src_row = bgra + static_cast<size_t>(y) * w * 4u;
+        uint8_t* dst_row = dst_base + static_cast<size_t>(y) * dst_stride_bytes;
+        for (uint32_t x = 0; x < copy_w; ++x) {
+            dst_row[x * 4u + 0u] = src_row[x * 4u + 2u]; // R <- B
+            dst_row[x * 4u + 1u] = src_row[x * 4u + 1u]; // G <- G
+            dst_row[x * 4u + 2u] = src_row[x * 4u + 0u]; // B <- R
+            dst_row[x * 4u + 3u] = 0xFFu;                // A (opaque display)
+        }
+    }
+    ANativeWindow_unlockAndPost(g_native_window);
+}
 
 std::string JStringToStdString(JNIEnv* env, jstring value) {
     if (!value) {
@@ -367,6 +425,240 @@ Java_org_ffubox_app_NativeBridge_nativeInspectFfu(JNIEnv* env, jobject /*thiz*/,
             << "}";
     }
     oss << "]}";
+    return env->NewStringUTF(oss.str().c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_org_ffubox_app_NativeBridge_nativeSetSurface(JNIEnv* env, jobject /*thiz*/, jobject surface) {
+    std::lock_guard<std::mutex> lk(g_surface_mutex);
+    if (g_native_window) {
+        ANativeWindow_release(g_native_window);
+        g_native_window = nullptr;
+    }
+    g_window_geom_w = 0;
+    g_window_geom_h = 0;
+    if (surface) {
+        g_native_window = ANativeWindow_fromSurface(env, surface);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_org_ffubox_app_NativeBridge_nativeStopShell(JNIEnv* /*env*/, jobject /*thiz*/) {
+    g_shell_stop_requested.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(g_shell_ctl_mutex);
+    if (g_active_shell_coreui) {
+        g_active_shell_coreui->RequestStop();
+    }
+    if (g_active_shell_kernel) {
+        g_active_shell_kernel->RequestStopAll();
+    }
+}
+
+JNIEXPORT jint JNICALL
+Java_org_ffubox_app_NativeBridge_nativeGetShellFrameCount(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return static_cast<jint>(g_shell_frame_count.load(std::memory_order_acquire));
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_ffubox_app_NativeBridge_nativeStartW10mShell(JNIEnv* env,
+                                                      jobject /*thiz*/,
+                                                      jstring profile_dir_j,
+                                                      jboolean enable_fastmem_j) {
+    std::lock_guard<std::mutex> lock(g_exec_mutex);
+
+    const std::string profile_dir = JStringToStdString(env, profile_dir_j);
+    const bool enable_fastmem = (enable_fastmem_j == JNI_TRUE);
+    if (profile_dir.empty()) {
+        return env->NewStringUTF(MakeRunErrorJson("profileDir is required.").c_str());
+    }
+
+    const std::string rootfs_dir = profile_dir + "/rootfs";
+    const std::string sys32_dir = rootfs_dir + "/Windows/System32";
+    const std::string casefold_path = profile_dir + "/casefold_index.txt";
+
+    if (!std::filesystem::exists(sys32_dir + "/ntdll.dll")) {
+        return env->NewStringUTF(
+            MakeRunErrorJson("Missing ntdll.dll at " + sys32_dir + "/ntdll.dll").c_str());
+    }
+
+    std::string starthost_host = rootfs_dir + "/Programs/Start/starthost.exe";
+    if (!std::filesystem::exists(starthost_host)) {
+        starthost_host = rootfs_dir + "/Programs/Start/StartHost.exe";
+    }
+    if (!std::filesystem::exists(starthost_host)) {
+        return env->NewStringUTF(
+            MakeRunErrorJson("Missing StartHost.exe under " + rootfs_dir + "/Programs/Start/").c_str());
+    }
+
+    ffubox::nt32::ApiSetResolver apiset;
+    std::string err;
+    if (!apiset.LoadFromFile(sys32_dir + "/ApiSetSchema.dll", &err)) {
+        return env->NewStringUTF(MakeRunErrorJson("ApiSetSchema load failed: " + err).c_str());
+    }
+
+    RegfRegistryAdapter reg;
+    reg.Mount("SYSTEM", sys32_dir + "/config/SYSTEM");
+    reg.Mount("SOFTWARE", sys32_dir + "/config/SOFTWARE");
+
+    g_shell_stop_requested.store(false, std::memory_order_release);
+    g_shell_frame_count.store(0, std::memory_order_release);
+    g_shell_running.store(true, std::memory_order_release);
+
+    auto run_shell_stage = [&](const char* label,
+                               const std::string& host_exe,
+                               const std::string& guest_exe,
+                               bool use_coreui_hle,
+                               int max_secs) -> std::pair<bool, std::string> {
+        const std::string overlay_dir = profile_dir + "/overlay_" + label;
+        std::error_code ec;
+        std::filesystem::create_directories(overlay_dir, ec);
+
+        ffubox::GuestArena arena;
+        if (!arena.Initialize(ffubox::kFullGuestArenaSize)) {
+            return {false, "Failed to initialize 4GB GuestArena."};
+        }
+        ffubox::ThunkRegistry thunks;
+        thunks.Initialize(arena);
+
+        ffubox::nt32::PeLoader loader(arena, thunks);
+        loader.SetApiSetResolver(&apiset);
+        if (!loader.SetRootfs(rootfs_dir, casefold_path)) {
+            return {false, "PeLoader::SetRootfs failed."};
+        }
+
+        ffubox::nt32::Nt32Kernel kernel(arena, thunks, loader);
+        kernel.SetRootfsDir(rootfs_dir);
+        kernel.SetOverlayDir(overlay_dir);
+        if (!kernel.Initialize("RM-1085_10586", 10, 0, 10586, enable_fastmem)) {
+            return {false, "Nt32Kernel::Initialize failed."};
+        }
+        kernel.SetApiSetMap(apiset.RawSectionBytes());
+        kernel.SetRegistryReader(&reg);
+        kernel.SetTraceSyscalls(false);
+        kernel.SetStopOnUnimpl(false);
+
+        ffubox::nt32::CoreUiHle coreui_hle;
+        ffubox::nt32::D3D11Hle d3d11_hle;
+        if (use_coreui_hle) {
+            if (!coreui_hle.Install(kernel, arena, thunks)) {
+                return {false, "CoreUiHle::Install failed."};
+            }
+            if (!d3d11_hle.Install(kernel, arena, thunks)) {
+                return {false, "D3D11Hle::Install failed."};
+            }
+            d3d11_hle.SetPresentCallback(
+                [](const uint8_t* bgra, uint32_t w, uint32_t h, uint32_t pcnt) {
+                    g_shell_frame_count.store(pcnt, std::memory_order_release);
+                    BlitBgraToNativeWindow(bgra, w, h);
+                });
+        }
+
+        ffubox::nt32::SsnTable ntdll_ssn;
+        std::string stage_err;
+        if (!ffubox::nt32::ExtractSsnTableFromFile(sys32_dir + "/ntdll.dll", ntdll_ssn, &stage_err)) {
+            return {false, "SSN extraction failed: " + stage_err};
+        }
+        kernel.SetSsnTable(std::move(ntdll_ssn));
+        for (const char* w32_mod : {"MinUser.dll", "GDI32.dll", "dcomp.dll"}) {
+            ffubox::nt32::SsnTable extra;
+            if (ffubox::nt32::ExtractSsnTableFromFile(sys32_dir + "/" + w32_mod, extra, &stage_err)) {
+                kernel.MergeSsnTable(extra);
+            }
+        }
+
+        ffubox::nt32::LoadedModule ntdll_mod, kbase_mod, exe_mod;
+        if (!loader.LoadImageFromFile(sys32_dir + "/ntdll.dll", ntdll_mod, &stage_err)) {
+            return {false, "Failed to load ntdll.dll: " + stage_err};
+        }
+        if (!loader.LoadImageFromFile(sys32_dir + "/kernelbase.dll", kbase_mod, &stage_err)) {
+            return {false, "Failed to load kernelbase.dll: " + stage_err};
+        }
+        if (!loader.LoadImageFromFile(host_exe, exe_mod, &stage_err)) {
+            return {false, "Failed to load " + host_exe + ": " + stage_err};
+        }
+
+        kernel.SetImageSubsystem(2); // IMAGE_SUBSYSTEM_WINDOWS_GUI
+        kernel.SetConsoleHandle(0);
+        kernel.SetProcessCommandLine(guest_exe, guest_exe);
+
+        {
+            std::lock_guard<std::mutex> ctl(g_shell_ctl_mutex);
+            g_active_shell_kernel = &kernel;
+            g_active_shell_coreui = use_coreui_hle ? &coreui_hle : nullptr;
+            if (g_shell_stop_requested.load(std::memory_order_acquire)) {
+                if (use_coreui_hle) coreui_hle.RequestStop();
+                kernel.RequestStopAll();
+            }
+        }
+
+        std::atomic<bool> stage_done{false};
+        std::thread watchdog;
+        if (max_secs > 0) {
+            watchdog = std::thread([&]() {
+                const auto deadline =
+                    std::chrono::steady_clock::now() + std::chrono::seconds(max_secs);
+                while (!stage_done.load(std::memory_order_acquire)) {
+                    if (g_shell_stop_requested.load(std::memory_order_acquire) ||
+                        std::chrono::steady_clock::now() >= deadline) {
+                        if (use_coreui_hle) coreui_hle.RequestStop();
+                        kernel.RequestStopAll();
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+            });
+        }
+
+        const bool ok = kernel.ExecuteLdrInitializeThunk(
+            ntdll_mod, exe_mod.base, exe_mod.entry_point, 10000000000ULL);
+
+        stage_done.store(true, std::memory_order_release);
+        if (use_coreui_hle) {
+            coreui_hle.RequestStop();
+        }
+        kernel.RequestStopAll();
+        if (watchdog.joinable()) {
+            watchdog.join();
+        }
+
+        {
+            std::lock_guard<std::mutex> ctl(g_shell_ctl_mutex);
+            g_active_shell_kernel = nullptr;
+            g_active_shell_coreui = nullptr;
+        }
+
+        std::string last_err;
+        if (kernel.Cpu() && !kernel.Cpu()->LastError().empty()) {
+            last_err = kernel.Cpu()->LastError();
+        }
+        return {ok, last_err};
+    };
+
+    const std::string sihost_host = sys32_dir + "/sihost.exe";
+    if (!g_shell_stop_requested.load(std::memory_order_acquire) &&
+        std::filesystem::exists(sihost_host)) {
+        ffubox::Logger::Instance().Log(ffubox::LogTag::LOADER, "W10M Shell: launching sihost.exe");
+        run_shell_stage("sihost", sihost_host, "C:\\Windows\\System32\\sihost.exe", false, 8);
+    }
+
+    std::pair<bool, std::string> start_res{false, "Stopped before StartHost.exe"};
+    if (!g_shell_stop_requested.load(std::memory_order_acquire)) {
+        ffubox::Logger::Instance().Log(ffubox::LogTag::LOADER, "W10M Shell: launching StartHost.exe");
+        start_res = run_shell_stage(
+            "starthost", starthost_host, "C:\\Programs\\Start\\StartHost.exe", true, 0);
+    }
+
+    g_shell_running.store(false, std::memory_order_release);
+    ffubox::Logger::Instance().Flush();
+
+    const auto recent = ffubox::Logger::Instance().GetRecentLines();
+    std::ostringstream oss;
+    oss << "{"
+        << "\"ok\":" << (start_res.first ? "true" : "false") << ","
+        << "\"frames\":" << g_shell_frame_count.load(std::memory_order_acquire) << ","
+        << "\"lastError\":\"" << JsonEscape(start_res.second) << "\","
+        << "\"logs\":" << AppendRecentLogsJson(recent, 80)
+        << "}";
     return env->NewStringUTF(oss.str().c_str());
 }
 

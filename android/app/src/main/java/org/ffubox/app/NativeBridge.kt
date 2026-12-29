@@ -1,5 +1,7 @@
 package org.ffubox.app
 
+import android.view.Surface
+
 /**
  * Kotlin JNI bridge into libffubox_core.so, libffubox_nt32.so, and libffubox_jni.so.
  */
@@ -23,6 +25,10 @@ object NativeBridge {
     ): String
 
     external fun nativeInspectFfu(ffuPath: String): String
+    external fun nativeSetSurface(surface: Surface?)
+    external fun nativeStartW10mShell(profileDir: String, enableFastmem: Boolean): String
+    external fun nativeStopShell()
+    external fun nativeGetShellFrameCount(): Int
     external fun nativeCreateSession(profileDir: String): Long
     external fun nativeBootProfile(sessionHandle: Long): Int
 }

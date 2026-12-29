@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,6 +19,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -32,8 +35,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -47,11 +52,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import org.ffubox.app.FfuInspectResult
 import org.ffubox.app.GuestRunResult
 import org.ffubox.app.HostInfo
@@ -84,9 +92,11 @@ fun FFUBoxApp() {
 
     var hostInfo by remember { mutableStateOf(HostInfo()) }
     var profilePresent by remember { mutableStateOf(false) }
+    var hasStartHost by remember { mutableStateOf(false) }
     var hasFltMc by remember { mutableStateOf(false) }
     var hasBootPrep by remember { mutableStateOf(false) }
     var enableFastmem by remember { mutableStateOf(true) }
+    var showW10mShell by remember { mutableStateOf(false) }
     var isRunningGuest by remember { mutableStateOf(false) }
     var runningLabel by remember { mutableStateOf("") }
     var consoleResult by remember { mutableStateOf<GuestRunResult?>(null) }
@@ -98,7 +108,9 @@ fun FFUBoxApp() {
 
     fun refreshProfileState() {
         val sys32 = File(profileDir, "rootfs/Windows/System32")
+        val startDir = File(profileDir, "rootfs/Programs/Start")
         profilePresent = File(sys32, "ntdll.dll").exists()
+        hasStartHost = File(startDir, "starthost.exe").exists() || File(startDir, "StartHost.exe").exists()
         hasFltMc = File(sys32, "fltMC.exe").exists()
         hasBootPrep = File(sys32, "BootPrep.exe").exists()
         installedPackages = PackageInstaller.loadInstalled(profileDir)
@@ -247,12 +259,14 @@ fun FFUBoxApp() {
                     hostInfo = hostInfo,
                     profileDir = profileDir,
                     profilePresent = profilePresent,
+                    hasStartHost = hasStartHost,
                     hasFltMc = hasFltMc,
                     hasBootPrep = hasBootPrep,
                     enableFastmem = enableFastmem,
                     isRunningGuest = isRunningGuest,
                     runningLabel = runningLabel,
                     isInspectingFfu = isInspectingFfu,
+                    onBootW10mShell = { showW10mShell = true },
                     onRunFltMc = { launchGuestExe("fltMC.exe", "/?", subsystem = 3) },
                     onRunBootPrep = { launchGuestExe("BootPrep.exe", "", subsystem = 2) },
                     onPickFfu = { ffuPicker.launch(arrayOf("*/*")) },
@@ -316,6 +330,18 @@ fun FFUBoxApp() {
             onDismiss = { ffuResult = null }
         )
     }
+
+    // Live W10M Shell (StartHost.exe) SurfaceView Dialog
+    if (showW10mShell) {
+        W10mShellDialog(
+            profileDir = profileDir,
+            enableFastmem = enableFastmem,
+            onDismiss = {
+                showW10mShell = false
+                refreshLogs()
+            }
+        )
+    }
 }
 
 @Composable
@@ -323,12 +349,14 @@ private fun StartPivot(
     hostInfo: HostInfo,
     profileDir: File,
     profilePresent: Boolean,
+    hasStartHost: Boolean,
     hasFltMc: Boolean,
     hasBootPrep: Boolean,
     enableFastmem: Boolean,
     isRunningGuest: Boolean,
     runningLabel: String,
     isInspectingFfu: Boolean,
+    onBootW10mShell: () -> Unit,
     onRunFltMc: () -> Unit,
     onRunBootPrep: () -> Unit,
     onPickFfu: () -> Unit,
@@ -408,6 +436,41 @@ private fun StartPivot(
                         onClick = onRescanProfile
                     )
                 }
+            }
+        }
+
+        // Wide Live Tile: Boot W10M Shell (StartHost.exe -> ANativeWindow SurfaceView)
+        MetroTile(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = !isRunningGuest, onClick = onBootW10mShell),
+            background = if (hasStartHost) Color(0xFF107C10) else Color(0xFF1A1A1A),
+            borderColor = if (hasStartHost) Color(0xFF2EA043) else Color(0xFF3A3A3A)
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("W10M SHELL • LIVE D3D11 SURFACE", style = MetroTypography.TileCaption)
+                    Text(
+                        text = if (hasStartHost) "1440×2560 • 400%" else "NO STARTHOST",
+                        color = if (hasStartHost) Color(0xFF98FB98) else MetroColors.Warning,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text("Boot W10M Shell (StartHost.exe)", style = MetroTypography.TileTitle)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = if (hasStartHost)
+                        "Launches sihost.exe + StartHost.exe with real DXGI VSync onto ANativeWindow"
+                    else
+                        "Push rm1085_10586 profile (rootfs/Programs/Start/starthost.exe) to boot",
+                    style = MetroTypography.TileCaption
+                )
             }
         }
 
@@ -868,6 +931,167 @@ private fun FfuInspectDialog(
             Spacer(modifier = Modifier.height(12.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 MetroActionChip(label = "close", onClick = onDismiss)
+            }
+        }
+    }
+}
+
+@Composable
+private fun W10mShellDialog(
+    profileDir: File,
+    enableFastmem: Boolean,
+    onDismiss: () -> Unit
+) {
+    var frameCount by remember { mutableIntStateOf(0) }
+    var statusText by remember { mutableStateOf("Booting sihost.exe → StartHost.exe...") }
+    var shellError by remember { mutableStateOf<String?>(null) }
+    var showLogs by remember { mutableStateOf(false) }
+    var liveLogs by remember { mutableStateOf("") }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching { NativeBridge.nativeStopShell() }
+            runCatching { NativeBridge.nativeSetSurface(null) }
+        }
+    }
+
+    LaunchedEffect(profileDir, enableFastmem) {
+        // Launch W10M shell on a background IO thread
+        launch(Dispatchers.IO) {
+            val raw = runCatching {
+                NativeBridge.nativeStartW10mShell(profileDir.absolutePath, enableFastmem)
+            }.getOrElse { err ->
+                """{"ok":false,"frames":0,"lastError":"${err.message}","logs":[]}"""
+            }
+            val parsedErr = runCatching {
+                val jo = JSONObject(raw)
+                val ok = jo.optBoolean("ok", false)
+                val err = jo.optString("lastError", "")
+                val frames = jo.optInt("frames", 0)
+                if (!ok && err.isNotBlank()) err else if (!ok && frames == 0) "Shell exited without presenting frames" else null
+            }.getOrNull()
+            withContext(Dispatchers.Main) {
+                shellError = parsedErr
+                statusText = if (parsedErr != null) "Stopped: $parsedErr" else "Shell stopped ($frameCount frames)"
+                liveLogs = runCatching { NativeBridge.nativeGetLogTail(120) }.getOrDefault("")
+            }
+        }
+
+        // Poll live frame count & logs while dialog is open
+        while (true) {
+            val fc = runCatching { NativeBridge.nativeGetShellFrameCount() }.getOrDefault(0)
+            frameCount = fc
+            if (fc > 0 && shellError == null) {
+                statusText = "LIVE • $fc frames • 1440×2560"
+            }
+            if (showLogs) {
+                liveLogs = withContext(Dispatchers.IO) {
+                    runCatching { NativeBridge.nativeGetLogTail(100) }.getOrDefault("")
+                }
+            }
+            delay(250L)
+        }
+    }
+
+    Dialog(
+        onDismissRequest = {
+            runCatching { NativeBridge.nativeStopShell() }
+            onDismiss()
+        },
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+        ) {
+            // Centered 9:16 SurfaceView receiving live 1440x2560 RGBA frames via ANativeWindow
+            AndroidView(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .fillMaxSize()
+                    .aspectRatio(9f / 16f, matchHeightConstraintsFirst = true),
+                factory = { ctx ->
+                    SurfaceView(ctx).apply {
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(holder: SurfaceHolder) {
+                                runCatching { NativeBridge.nativeSetSurface(holder.surface) }
+                            }
+
+                            override fun surfaceChanged(
+                                holder: SurfaceHolder,
+                                format: Int,
+                                width: Int,
+                                height: Int
+                            ) {
+                                runCatching { NativeBridge.nativeSetSurface(holder.surface) }
+                            }
+
+                            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                runCatching { NativeBridge.nativeSetSurface(null) }
+                            }
+                        })
+                    }
+                }
+            )
+
+            // Top translucent HUD bar
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = statusText,
+                    style = MetroTypography.MonoLog.copy(
+                        color = if (shellError != null) MetroColors.Warning else Color.White
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MetroActionChip(
+                        label = if (showLogs) "hide logs" else "logs",
+                        onClick = {
+                            showLogs = !showLogs
+                            if (showLogs) {
+                                liveLogs = runCatching { NativeBridge.nativeGetLogTail(100) }.getOrDefault("")
+                            }
+                        }
+                    )
+                    MetroActionChip(
+                        label = "stop",
+                        onClick = {
+                            runCatching { NativeBridge.nativeStopShell() }
+                            onDismiss()
+                        }
+                    )
+                }
+            }
+
+            // Optional toggleable diagnostic log overlay
+            if (showLogs || shellError != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(260.dp)
+                        .background(Color(0xE60A0A0A))
+                        .border(BorderStroke(1.dp, MetroColors.Accent), RectangleShape)
+                        .padding(10.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        text = if (liveLogs.isNotBlank()) liveLogs else (shellError ?: "Waiting for logs..."),
+                        style = MetroTypography.MonoLog.copy(color = Color.White.copy(alpha = 0.9f))
+                    )
+                }
             }
         }
     }
