@@ -2080,12 +2080,36 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
                 uint8_t guid_last;
                 const char* guid_str;
                 const char* aumid;
+                const char* display_name;
+                const char* bg_color;
+                const char* logo_uri;
             };
             static constexpr TileSpec kTiles[] = {
-                {0x51, "{11111111-2222-3333-4444-555555555551}", "Microsoft.WindowsStore_8wekyb3d8bbwe!App"},
-                {0x52, "{11111111-2222-3333-4444-555555555552}", "Microsoft.WindowsPhone_8wekyb3d8bbwe!App"},
-                {0x53, "{11111111-2222-3333-4444-555555555553}", "Microsoft.Messaging_8wekyb3d8bbwe!App"},
-                {0x54, "{11111111-2222-3333-4444-555555555554}", "Microsoft.WindowsCamera_8wekyb3d8bbwe!App"},
+                {0x51, "{11111111-2222-3333-4444-555555555551}",
+                 "Microsoft.WindowsStore_8wekyb3d8bbwe!App", "Store", "#FF0078D7",
+                 "file:///C:/Windows/SystemApps/Microsoft.LockApp_cw5n1h2txyewy/Assets/Logo.scale-100.png"},
+                {0x52, "{11111111-2222-3333-4444-555555555552}",
+                 "Microsoft.Windows.Cortana_cw5n1h2txyewy!CortanaUI", "Cortana", "#FF107C10",
+                 "file:///C:/Windows/SystemApps/Microsoft.Windows.Cortana_cw5n1h2txyewy/Assets/Icons/MediumTile.scale-150.png"},
+                {0x53, "{11111111-2222-3333-4444-555555555553}",
+                 "Microsoft.Windows.FileExplorer_cw5n1h2txyewy!App", "File Explorer", "#FFE81123",
+                 "file:///C:/Windows/SystemApps/Microsoft.Windows.FileExplorer_cw5n1h2txyewy/Assets/SquareTile150x150.scale-400.png"},
+                {0x54, "{11111111-2222-3333-4444-555555555554}",
+                 "Microsoft.WindowsCamera_8wekyb3d8bbwe!App", "Camera", "#FF881798",
+                 "file:///C:/Windows/SystemApps/Microsoft.Windows.FileExplorer_cw5n1h2txyewy/Assets/PPIRemovableStorageDevicesSquareTile150x150.scale-400.png"},
+            };
+            auto append_tlv = [](std::vector<uint8_t>& blob, uint32_t prop_id, const char* val) {
+                const uint32_t cch = static_cast<uint32_t>(std::strlen(val));
+                const uint32_t rec_sz = 8u + (cch + 1u) * 2u;
+                const uint32_t padded_sz = (rec_sz + 3u) & ~3u;
+                for (int i = 0; i < 4; ++i) blob.push_back(static_cast<uint8_t>((padded_sz >> (i * 8)) & 0xFFu));
+                for (int i = 0; i < 4; ++i) blob.push_back(static_cast<uint8_t>((prop_id >> (i * 8)) & 0xFFu));
+                for (uint32_t i = 0; i <= cch; ++i) {
+                    const uint16_t ch = (i < cch) ? static_cast<uint16_t>(static_cast<unsigned char>(val[i])) : 0u;
+                    blob.push_back(static_cast<uint8_t>(ch & 0xFFu));
+                    blob.push_back(static_cast<uint8_t>((ch >> 8) & 0xFFu));
+                }
+                while (blob.size() % 4u != 0) blob.push_back(0u);
             };
             append_u32(static_cast<uint32_t>(sizeof(kTiles) / sizeof(kTiles[0]))); // tileCount = 4
             for (const auto& t : kTiles) {
@@ -2102,7 +2126,16 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
                 // str4: 7-token colon-delimited activator string parsed by ApplicationActivator::Parse
                 std::string act = std::string("MODERNAPP:") + t.aumid + ":App:0:0:" + t.guid_str + ":0";
                 append_wstr(act.c_str());
-                append_u32(0u); // blob1 len
+                // blob1: packed TLV property bag parsed by VEEventDispatcher.dll+0x23290
+                std::vector<uint8_t> blob1;
+                append_tlv(blob1, 0x000f00bbu, t.display_name); // Template_Default_DisplayName
+                append_tlv(blob1, 0x000f00bdu, t.display_name); // Template_Default_ShortName
+                append_tlv(blob1, 0x000f003au, t.bg_color);     // Template_Default_BackgroundColor
+                append_tlv(blob1, 0x000f0056u, "light");        // Template_Default_ForegroundText
+                append_tlv(blob1, 0x020f0057u, "1");            // Template_Square150x150_Default_ShowName
+                append_tlv(blob1, 0x020f0001u, t.logo_uri);     // Template_Square150x150_Default_BackgroundImageUri
+                append_u32(static_cast<uint32_t>(blob1.size()));
+                st.data.insert(st.data.end(), blob1.begin(), blob1.end());
                 append_u32(0u); // blob2 len
                 append_u32(0u); // blob3 len
             }
