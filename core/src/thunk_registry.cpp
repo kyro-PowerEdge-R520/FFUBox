@@ -238,7 +238,9 @@ bool ThunkRegistry::Dispatch(uint32_t thunk_id, CpuContext& cpu, GuestArena& are
     if (!fn) {
         return false;
     }
+#ifndef __ANDROID__
     Logger::Instance().Log(LogTag::THUNK, "Dispatch HLE " + name);
+#endif
     ThunkCallContext call_ctx(cpu, arena);
     fn(call_ctx);
     return true;

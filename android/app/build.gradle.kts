@@ -12,8 +12,8 @@ android {
         applicationId = "org.ffubox.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.14"
+        versionCode = 7
+        versionName = "0.15"
 
         ndk {
             abiFilters += "arm64-v8a"

@@ -160,12 +160,8 @@ std::string PeLoader::ResolveRootfsPath(const std::string& dll_name) const {
     if (it != casefold_map_.end()) {
         return (std::filesystem::path(rootfs_dir_) / it->second).string();
     }
-    // Direct fallback
-    const auto direct = std::filesystem::path(rootfs_dir_) / "Windows" / "System32" / EnsureDllExt(dll_name);
-    if (std::filesystem::exists(direct)) {
-        return direct.string();
-    }
-    return {};
+    // Case-insensitive fallback via ResolveRelativePath
+    return ResolveRelativePath("Windows/System32/" + EnsureDllExt(dll_name));
 }
 
 bool PeLoader::LoadDependencyByName(const std::string& dll_name,

@@ -150,11 +150,14 @@ private fun formatProfileTitle(dir: File): String {
     if (manifest.exists()) {
         runCatching {
             val jo = JSONObject(manifest.readText())
-            val id = jo.optString("id", "").ifBlank { jo.optString("profile_id", "") }
+            var id = jo.optString("id", "").ifBlank { jo.optString("profile_id", "") }
             val osBuild = jo.optString("os_build", "")
             val buildNum = Regex("""\b(10\d{3}|14\d{3}|15\d{3})\b""").find(osBuild)?.value
                 ?: osBuild.split('.').getOrNull(2)?.takeIf { it.all(Char::isDigit) }
                 ?: ""
+            if (id.equals("RM-1085", ignoreCase = true) && !dir.name.contains("rm1085", ignoreCase = true)) {
+                id = dir.name.replace('_', ' ').uppercase()
+            }
             if (id.isNotBlank()) {
                 return if (buildNum.isNotBlank()) "$id · Windows 10 Mobile $buildNum"
                 else "$id · Windows 10 Mobile"
@@ -1172,7 +1175,11 @@ private fun W10mShellDialog(
         var prevFrames = 0
         var prevTimeMs = System.currentTimeMillis()
         while (true) {
-            val fc = runCatching { NativeBridge.nativeGetShellFrameCount() }.getOrDefault(0)
+            val statsRaw = runCatching { NativeBridge.nativeGetShellStats() }.getOrDefault("0|0|WAIT|0|0")
+            val parts = statsRaw.split('|')
+            val fc = parts.getOrNull(0)?.toIntOrNull() ?: 0
+            val nz = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+            val blit = parts.getOrNull(2) ?: "WAIT"
             val nowMs = System.currentTimeMillis()
             val dtMs = (nowMs - prevTimeMs).coerceAtLeast(1L)
             if (dtMs >= 1000L) {
@@ -1182,7 +1189,8 @@ private fun W10mShellDialog(
             }
             frameCount = fc
             if (fc > 0 && shellError == null) {
-                statusText = "LIVE • $fc frames ($currentFps fps) • 1440×2560"
+                val nzStr = if (nz >= 1000L) "${nz / 1000L}k" else "$nz"
+                statusText = "LIVE • $fc f ($currentFps fps) • nz=$nzStr • blit=$blit"
             }
             if (showLogs) {
                 liveLogs = withContext(Dispatchers.IO) {
@@ -1220,6 +1228,7 @@ private fun W10mShellDialog(
                                 width: Int,
                                 height: Int
                             ) {
+                                surfaceTexture.setDefaultBufferSize(1440, 2560)
                                 activeSurface?.release()
                                 val s = Surface(surfaceTexture)
                                 activeSurface = s

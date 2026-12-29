@@ -44,35 +44,58 @@ std::mutex g_shell_ctl_mutex;
 std::atomic<bool> g_shell_stop_requested{false};
 std::atomic<bool> g_shell_running{false};
 std::atomic<uint32_t> g_shell_frame_count{0};
+std::atomic<uint64_t> g_shell_last_nonzero_px{0};
+std::atomic<int32_t> g_shell_last_blit_rc{-999};
+std::atomic<uint32_t> g_shell_last_buf_w{0};
+std::atomic<uint32_t> g_shell_last_buf_h{0};
 std::atomic<uint64_t> g_extract_files_done{0};
 std::atomic<uint64_t> g_extract_bytes_done{0};
 ffubox::nt32::Nt32Kernel* g_active_shell_kernel = nullptr;
 ffubox::nt32::CoreUiHle* g_active_shell_coreui = nullptr;
 
-void BlitBgraToNativeWindow(const uint8_t* bgra, uint32_t w, uint32_t h) {
+void BlitBgraToNativeWindow(const uint8_t* bgra, uint32_t w, uint32_t h, uint32_t pcnt) {
     if (!bgra || w == 0 || h == 0) {
+        g_shell_last_blit_rc.store(-100, std::memory_order_release);
         return;
     }
     std::lock_guard<std::mutex> lk(g_surface_mutex);
     if (!g_native_window) {
+        g_shell_last_blit_rc.store(-101, std::memory_order_release);
+        if (pcnt == 1 || pcnt == 10) {
+            ffubox::Logger::Instance().Log(ffubox::LogTag::LOADER, "[SURFACE] Blit skipped: g_native_window is null");
+        }
         return;
     }
     if (g_window_geom_w != w || g_window_geom_h != h) {
-        if (ANativeWindow_setBuffersGeometry(
-                g_native_window,
-                static_cast<int32_t>(w),
-                static_cast<int32_t>(h),
-                WINDOW_FORMAT_RGBA_8888) == 0) {
+        const int32_t geom_rc = ANativeWindow_setBuffersGeometry(
+            g_native_window,
+            static_cast<int32_t>(w),
+            static_cast<int32_t>(h),
+            WINDOW_FORMAT_RGBA_8888);
+        if (geom_rc == 0) {
             g_window_geom_w = w;
             g_window_geom_h = h;
+        } else {
+            ffubox::Logger::Instance().Log(
+                ffubox::LogTag::LOADER,
+                "[SURFACE] ANativeWindow_setBuffersGeometry failed rc=" + std::to_string(geom_rc));
         }
     }
     ANativeWindow_Buffer buf{};
-    if (ANativeWindow_lock(g_native_window, &buf, nullptr) != 0 || !buf.bits) {
+    const int32_t lock_rc = ANativeWindow_lock(g_native_window, &buf, nullptr);
+    if (lock_rc != 0 || !buf.bits) {
+        g_shell_last_blit_rc.store(lock_rc != 0 ? lock_rc : -102, std::memory_order_release);
+        if (pcnt <= 3 || pcnt == 10 || pcnt == 28) {
+            ffubox::Logger::Instance().Log(
+                ffubox::LogTag::LOADER,
+                "[SURFACE] ANativeWindow_lock failed rc=" + std::to_string(lock_rc));
+        }
         return;
     }
     const uint32_t copy_w = std::min(w, static_cast<uint32_t>(buf.width > 0 ? buf.width : 0));
     const uint32_t copy_h = std::min(h, static_cast<uint32_t>(buf.height > 0 ? buf.height : 0));
+    g_shell_last_buf_w.store(copy_w, std::memory_order_release);
+    g_shell_last_buf_h.store(copy_h, std::memory_order_release);
     uint8_t* dst_base = static_cast<uint8_t*>(buf.bits);
     const size_t dst_stride_bytes = static_cast<size_t>(buf.stride) * 4u;
     for (uint32_t y = 0; y < copy_h; ++y) {
@@ -85,7 +108,15 @@ void BlitBgraToNativeWindow(const uint8_t* bgra, uint32_t w, uint32_t h) {
             dst_row[x * 4u + 3u] = 0xFFu;                // A (opaque display)
         }
     }
-    ANativeWindow_unlockAndPost(g_native_window);
+    const int32_t post_rc = ANativeWindow_unlockAndPost(g_native_window);
+    g_shell_last_blit_rc.store(post_rc, std::memory_order_release);
+    if (pcnt == 1 || pcnt == 10 || post_rc != 0) {
+        char sbuf[160];
+        std::snprintf(sbuf, sizeof(sbuf),
+                      "[SURFACE] Blit #%u: buf=%dx%d stride=%d fmt=%d post_rc=%d",
+                      pcnt, buf.width, buf.height, buf.stride, buf.format, post_rc);
+        ffubox::Logger::Instance().Log(ffubox::LogTag::LOADER, sbuf);
+    }
 }
 
 std::string JStringToStdString(JNIEnv* env, jstring value) {
@@ -746,6 +777,9 @@ Java_org_ffubox_app_NativeBridge_nativeExtractFfuProfileFd(JNIEnv* env,
     auto profile = ffubox::prep::FindDeviceProfile(profile_id);
     if (!profile) {
         profile = ffubox::prep::FindDeviceProfile("RM-1085");
+        if (profile && !profile_id.empty()) {
+            profile->id = profile_id;
+        }
     }
     if (profile) {
         ffubox::prep::WriteProfileManifest(*profile, out_dir, os_build, &err);
@@ -846,6 +880,19 @@ Java_org_ffubox_app_NativeBridge_nativeStopShell(JNIEnv* /*env*/, jobject /*thiz
 JNIEXPORT jint JNICALL
 Java_org_ffubox_app_NativeBridge_nativeGetShellFrameCount(JNIEnv* /*env*/, jobject /*thiz*/) {
     return static_cast<jint>(g_shell_frame_count.load(std::memory_order_acquire));
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_ffubox_app_NativeBridge_nativeGetShellStats(JNIEnv* env, jobject /*thiz*/) {
+    const uint32_t frames = g_shell_frame_count.load(std::memory_order_acquire);
+    const uint64_t nz = g_shell_last_nonzero_px.load(std::memory_order_acquire);
+    const int32_t rc = g_shell_last_blit_rc.load(std::memory_order_acquire);
+    const uint32_t bw = g_shell_last_buf_w.load(std::memory_order_acquire);
+    const uint32_t bh = g_shell_last_buf_h.load(std::memory_order_acquire);
+    std::ostringstream oss;
+    oss << frames << "|" << nz << "|" << (rc == 0 ? "OK" : ("ERR(" + std::to_string(rc) + ")"))
+        << "|" << bw << "|" << bh;
+    return env->NewStringUTF(oss.str().c_str());
 }
 
 JNIEXPORT jstring JNICALL
@@ -955,24 +1002,27 @@ Java_org_ffubox_app_NativeBridge_nativeStartW10mShell(JNIEnv* env,
             d3d11_hle.SetPresentCallback(
                 [](const uint8_t* bgra, uint32_t w, uint32_t h, uint32_t pcnt) {
                     g_shell_frame_count.store(pcnt, std::memory_order_release);
-                    if (bgra && w > 0 && h > 0 && (pcnt == 1 || pcnt == 10 || pcnt == 28)) {
+                    if (bgra && w > 0 && h > 0) {
                         uint64_t nz = 0;
                         const uint32_t* p32 = reinterpret_cast<const uint32_t*>(bgra);
                         const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
-                        for (size_t i = 0; i < total; i += 16) {
+                        for (size_t i = 0; i < total; i += 64) {
                             if ((p32[i] & 0x00FFFFFFu) != 0) ++nz;
                         }
-                        const uint32_t sx = std::min(w - 1, 250u);
-                        const uint32_t sy = std::min(h - 1, 250u);
-                        const uint8_t* sp = bgra + (static_cast<size_t>(sy) * w + sx) * 4u;
-                        char buf[160];
-                        std::snprintf(buf, sizeof(buf),
-                                      "Present #%u: %ux%u nonzero_sample=%llu tile_rgb=(%u,%u,%u) a=%u",
-                                      pcnt, w, h, static_cast<unsigned long long>(nz * 16),
-                                      sp[2], sp[1], sp[0], sp[3]);
-                        ffubox::Logger::Instance().Log(ffubox::LogTag::LOADER, buf);
+                        g_shell_last_nonzero_px.store(nz * 64, std::memory_order_release);
+                        if (pcnt == 1 || pcnt == 10 || pcnt == 28) {
+                            const uint32_t sx = std::min(w - 1, 250u);
+                            const uint32_t sy = std::min(h - 1, 250u);
+                            const uint8_t* sp = bgra + (static_cast<size_t>(sy) * w + sx) * 4u;
+                            char buf[160];
+                            std::snprintf(buf, sizeof(buf),
+                                          "Present #%u: %ux%u nonzero_sample=%llu tile_rgb=(%u,%u,%u) a=%u",
+                                          pcnt, w, h, static_cast<unsigned long long>(nz * 64),
+                                          sp[2], sp[1], sp[0], sp[3]);
+                            ffubox::Logger::Instance().Log(ffubox::LogTag::LOADER, buf);
+                        }
                     }
-                    BlitBgraToNativeWindow(bgra, w, h);
+                    BlitBgraToNativeWindow(bgra, w, h, pcnt);
                 });
         }
 

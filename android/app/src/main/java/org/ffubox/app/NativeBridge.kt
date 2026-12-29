@@ -33,6 +33,7 @@ object NativeBridge {
     external fun nativeStartW10mShell(profileDir: String, enableFastmem: Boolean): String
     external fun nativeStopShell()
     external fun nativeGetShellFrameCount(): Int
+    external fun nativeGetShellStats(): String
     external fun nativeCreateSession(profileDir: String): Long
     external fun nativeBootProfile(sessionHandle: Long): Int
 }
