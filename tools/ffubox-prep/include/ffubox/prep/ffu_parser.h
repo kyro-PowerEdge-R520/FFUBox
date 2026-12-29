@@ -121,6 +121,7 @@ public:
     FfuDisk& operator=(FfuDisk&& other) noexcept;
 
     bool OpenFile(const std::string& path, std::string* error_out = nullptr);
+    bool OpenFd(int fd, std::string* error_out = nullptr);
     bool OpenBuffer(const uint8_t* data, size_t size, std::string* error_out = nullptr);
     void Close();
 
@@ -154,6 +155,10 @@ public:
     static bool ParseFile(const std::string& path,
                           FfuImageInfo& out_info,
                           std::string* error_out = nullptr);
+
+    static bool ParseFd(int fd,
+                        FfuImageInfo& out_info,
+                        std::string* error_out = nullptr);
 
     // Phase 0 stubs for secondary firmware formats
     static bool ImportLooseWimDump(const std::string& dump_dir,

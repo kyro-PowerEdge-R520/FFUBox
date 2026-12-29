@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <sstream>
@@ -99,7 +100,7 @@ void FfuDisk::Close() {
 }
 
 bool FfuDisk::ReadRaw(uint64_t file_offset, uint8_t* dst, size_t size) const {
-    if (file_offset + size > source_size_) {
+    if (file_offset > source_size_ || size > source_size_ - file_offset) {
         return false;
     }
     if (mem_buf_ != nullptr) {
@@ -111,8 +112,17 @@ bool FfuDisk::ReadRaw(uint64_t file_offset, uint8_t* dst, size_t size) const {
     }
     size_t done = 0;
     while (done < size) {
-        const ssize_t n = pread(fd_, dst + done, size - done, static_cast<off_t>(file_offset + done));
-        if (n <= 0) {
+        const uint64_t off = file_offset + done;
+#if defined(__ANDROID__) || defined(__linux__)
+        const ssize_t n = pread64(fd_, dst + done, size - done, static_cast<off64_t>(off));
+#else
+        const ssize_t n = pread(fd_, dst + done, size - done, static_cast<off_t>(off));
+#endif
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) {
             return false;
         }
         done += static_cast<size_t>(n);
@@ -124,17 +134,54 @@ bool FfuDisk::OpenFile(const std::string& path, std::string* error_out) {
     Close();
     const int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) {
-        if (error_out) *error_out = "Failed to open FFU file: " + path;
+        if (error_out) *error_out = "Failed to open FFU file: " + path + " (errno=" + std::to_string(errno) + ")";
         return false;
     }
+    const bool ok = OpenFd(fd, error_out);
+    close(fd);
+    return ok;
+}
+
+bool FfuDisk::OpenFd(int fd, std::string* error_out) {
+    Close();
+    if (fd < 0) {
+        if (error_out) *error_out = "Invalid FFU file descriptor";
+        return false;
+    }
+    const int dup_fd = dup(fd);
+    if (dup_fd < 0) {
+        if (error_out) *error_out = "Failed to dup FFU fd (errno=" + std::to_string(errno) + ")";
+        return false;
+    }
+    uint64_t file_size = 0;
+#if defined(__ANDROID__) || defined(__linux__)
+    struct stat64 st{};
+    if (fstat64(dup_fd, &st) == 0 && st.st_size > 0) {
+        file_size = static_cast<uint64_t>(st.st_size);
+    } else {
+        const off64_t end = lseek64(dup_fd, 0, SEEK_END);
+        if (end > 0) {
+            file_size = static_cast<uint64_t>(end);
+        }
+    }
+#else
     struct stat st{};
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
-        close(fd);
-        if (error_out) *error_out = "Failed to stat or empty FFU file: " + path;
+    if (fstat(dup_fd, &st) == 0 && st.st_size > 0) {
+        file_size = static_cast<uint64_t>(st.st_size);
+    } else {
+        const off_t end = lseek(dup_fd, 0, SEEK_END);
+        if (end > 0) {
+            file_size = static_cast<uint64_t>(end);
+        }
+    }
+#endif
+    if (file_size == 0) {
+        close(dup_fd);
+        if (error_out) *error_out = "Failed to determine FFU size or file is empty (errno=" + std::to_string(errno) + ")";
         return false;
     }
-    fd_ = fd;
-    source_size_ = static_cast<uint64_t>(st.st_size);
+    fd_ = dup_fd;
+    source_size_ = file_size;
     if (!ParseHeadersAndGpt(error_out)) {
         Close();
         return false;
@@ -378,10 +425,36 @@ bool FfuDisk::ParseHeadersAndGpt(std::string* error_out) {
     }
     info_.mapped_block_count = info_.block_to_payload_offset.size();
 
-    // 5. Parse GPT Header at LBA 1
+    // 5. Parse GPT Header at LBA 1 (support both 512 B and 4096 B sector sizes)
     GptHeader gpt{};
-    if (!ReadDisk(kSectorSize, reinterpret_cast<uint8_t*>(&gpt), sizeof(gpt))) {
-        if (error_out) *error_out = "Unable to read LBA 1 GPT Header from virtual FFU disk";
+    uint64_t sector_size = kSectorSize;
+    bool gpt_read_ok = ReadDisk(kSectorSize, reinterpret_cast<uint8_t*>(&gpt), sizeof(gpt));
+    if (!gpt_read_ok || std::memcmp(gpt.Signature, "EFI PART", 8) != 0) {
+        GptHeader gpt4k{};
+        if (ReadDisk(4096ULL, reinterpret_cast<uint8_t*>(&gpt4k), sizeof(gpt4k)) &&
+            std::memcmp(gpt4k.Signature, "EFI PART", 8) == 0) {
+            gpt = gpt4k;
+            sector_size = 4096ULL;
+            gpt_read_ok = true;
+        }
+    }
+    if (!gpt_read_ok) {
+        if (error_out) {
+            std::ostringstream eoss;
+            auto it0 = info_.block_to_payload_offset.find(0);
+            eoss << "Unable to read LBA 1 GPT Header from virtual FFU disk"
+                 << " (source_size=" << source_size_
+                 << ", block_size=" << info_.block_size_bytes
+                 << ", payload_base=" << info_.payload_base_offset
+                 << ", mapped_blocks=" << info_.mapped_block_count;
+            if (it0 != info_.block_to_payload_offset.end()) {
+                eoss << ", blk0_offset=" << it0->second;
+            } else {
+                eoss << ", blk0=unmapped";
+            }
+            eoss << ", errno=" << errno << ")";
+            *error_out = eoss.str();
+        }
         return false;
     }
     if (std::memcmp(gpt.Signature, "EFI PART", 8) != 0) {
@@ -396,7 +469,7 @@ bool FfuDisk::ParseHeadersAndGpt(std::string* error_out) {
     }
 
     std::vector<uint8_t> entry_buf(entry_size);
-    const uint64_t table_offset = gpt.PartitionEntryLBA * kSectorSize;
+    const uint64_t table_offset = gpt.PartitionEntryLBA * sector_size;
     for (uint32_t i = 0; i < gpt.NumPartitionEntries; ++i) {
         if (!ReadDisk(table_offset + static_cast<uint64_t>(i) * entry_size,
                       entry_buf.data(), entry_size)) {
@@ -417,8 +490,8 @@ bool FfuDisk::ParseHeadersAndGpt(std::string* error_out) {
         pi.name = DecodeUtf16Ascii(pe.NameUtf16, 36);
         pi.first_lba = pe.FirstLBA;
         pi.last_lba = pe.LastLBA;
-        pi.size_bytes = (pe.LastLBA >= pe.FirstLBA) ? (pe.LastLBA - pe.FirstLBA + 1) * kSectorSize : 0;
-        pi.detected_fs = DetectFilesystem(pe.FirstLBA);
+        pi.size_bytes = (pe.LastLBA >= pe.FirstLBA) ? (pe.LastLBA - pe.FirstLBA + 1) * sector_size : 0;
+        pi.detected_fs = DetectFilesystem(pe.FirstLBA * (sector_size / kSectorSize));
         info_.partitions.push_back(std::move(pi));
     }
 
@@ -450,6 +523,17 @@ bool FfuParser::ParseFile(const std::string& path,
                           std::string* error_out) {
     FfuDisk disk;
     if (!disk.OpenFile(path, error_out)) {
+        return false;
+    }
+    out_info = disk.Info();
+    return true;
+}
+
+bool FfuParser::ParseFd(int fd,
+                        FfuImageInfo& out_info,
+                        std::string* error_out) {
+    FfuDisk disk;
+    if (!disk.OpenFd(fd, error_out)) {
         return false;
     }
     out_info = disk.Info();

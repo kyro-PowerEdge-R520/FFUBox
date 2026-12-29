@@ -23,8 +23,11 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -83,11 +86,43 @@ private val DEFAULT_REPOS = listOf(
     )
 )
 
+private fun findBestProfileDir(context: Context): File {
+    val defaultDir = File(context.filesDir, "profiles/rm1085_10586")
+    val roots = listOfNotNull(
+        File(context.filesDir, "profiles"),
+        context.getExternalFilesDir(null)?.let { File(it, "profiles") }
+    )
+    var firstValid: File? = null
+    for (root in roots) {
+        val children = root.listFiles()?.filter { it.isDirectory }?.sortedByDescending { it.lastModified() } ?: continue
+        for (dir in children) {
+            val hasNtdll = File(dir, "rootfs/Windows/System32/ntdll.dll").exists()
+            if (!hasNtdll) continue
+            if (firstValid == null) firstValid = dir
+            val startDir = File(dir, "rootfs/Programs/Start")
+            if (File(startDir, "starthost.exe").exists() || File(startDir, "StartHost.exe").exists()) {
+                return dir
+            }
+        }
+    }
+    return firstValid ?: defaultDir
+}
+
+private fun sanitizeProfileName(platformId: String, osVersion: String): String {
+    val base = platformId
+        .lowercase()
+        .replace(Regex("[^a-z0-9]+"), "_")
+        .trim('_')
+        .ifBlank { "w10m" }
+    val ver = osVersion.split('.').getOrNull(2)?.filter { it.isDigit() }.orEmpty()
+    return if (ver.isNotBlank()) "${base}_${ver}" else base
+}
+
 @Composable
 fun FFUBoxApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val profileDir = remember { File(context.filesDir, "profiles/rm1085_10586") }
+    var profileDir by remember { mutableStateOf(findBestProfileDir(context)) }
     val logFile = remember { File(context.filesDir, "logs/ffubox.log") }
 
     var hostInfo by remember { mutableStateOf(HostInfo()) }
@@ -100,20 +135,25 @@ fun FFUBoxApp() {
     var isRunningGuest by remember { mutableStateOf(false) }
     var runningLabel by remember { mutableStateOf("") }
     var consoleResult by remember { mutableStateOf<GuestRunResult?>(null) }
+    var selectedFfuUri by remember { mutableStateOf<Uri?>(null) }
     var ffuResult by remember { mutableStateOf<FfuInspectResult?>(null) }
     var isInspectingFfu by remember { mutableStateOf(false) }
+    var isExtractingFfu by remember { mutableStateOf(false) }
+    var extractProgressText by remember { mutableStateOf<String?>(null) }
     var installedPackages by remember { mutableStateOf<List<InstalledPackage>>(emptyList()) }
     var sideloadStatus by remember { mutableStateOf<String?>(null) }
     var logTail by remember { mutableStateOf("") }
 
-    fun refreshProfileState() {
-        val sys32 = File(profileDir, "rootfs/Windows/System32")
-        val startDir = File(profileDir, "rootfs/Programs/Start")
+    fun refreshProfileState(dirOverride: File? = null) {
+        val active = dirOverride ?: findBestProfileDir(context)
+        profileDir = active
+        val sys32 = File(active, "rootfs/Windows/System32")
+        val startDir = File(active, "rootfs/Programs/Start")
         profilePresent = File(sys32, "ntdll.dll").exists()
         hasStartHost = File(startDir, "starthost.exe").exists() || File(startDir, "StartHost.exe").exists()
         hasFltMc = File(sys32, "fltMC.exe").exists()
         hasBootPrep = File(sys32, "BootPrep.exe").exists()
-        installedPackages = PackageInstaller.loadInstalled(profileDir)
+        installedPackages = PackageInstaller.loadInstalled(active)
     }
 
     fun refreshLogs() {
@@ -138,33 +178,73 @@ fun FFUBoxApp() {
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
+        selectedFfuUri = uri
         isInspectingFfu = true
+        extractProgressText = null
         scope.launch(Dispatchers.IO) {
             val result = try {
-                val tmpFfu = File(context.cacheDir, "inspect_selected.ffu")
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(tmpFfu).use { output ->
-                        val buf = ByteArray(1024 * 1024)
-                        // Copy up to 256MB for fast header + GPT inspection on mobile
-                        var total = 0L
-                        val maxCopy = 256L * 1024L * 1024L
-                        while (total < maxCopy) {
-                            val r = input.read(buf)
-                            if (r <= 0) break
-                            output.write(buf, 0, r)
-                            total += r
-                        }
-                    }
-                }
-                val json = NativeBridge.nativeInspectFfu(tmpFfu.absolutePath)
-                tmpFfu.delete()
-                FfuInspectResult.fromJson(json)
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    val json = NativeBridge.nativeInspectFfuFd(pfd.fd)
+                    FfuInspectResult.fromJson(json)
+                } ?: FfuInspectResult(ok = false, error = "Unable to open ParcelFileDescriptor for selected FFU")
             } catch (e: Exception) {
                 FfuInspectResult(ok = false, error = e.message ?: "Failed to read FFU")
             }
             withContext(Dispatchers.Main) {
                 isInspectingFfu = false
                 ffuResult = result
+                refreshLogs()
+            }
+        }
+    }
+
+    fun startFfuExtraction(info: FfuInspectResult) {
+        val uri = selectedFfuUri ?: return
+        if (isExtractingFfu) return
+        isExtractingFfu = true
+        extractProgressText = "Mounting MainOS NTFS..."
+        val targetName = sanitizeProfileName(info.platformId, info.osVersion)
+        val targetDir = File(context.filesDir, "profiles/$targetName")
+
+        scope.launch(Dispatchers.IO) {
+            val poller = launch {
+                while (isExtractingFfu) {
+                    val prog = runCatching { NativeBridge.nativeGetExtractProgress() }.getOrDefault("0|0")
+                    val parts = prog.split('|')
+                    val files = parts.getOrNull(0)?.toLongOrNull() ?: 0L
+                    if (files > 0) {
+                        withContext(Dispatchers.Main) {
+                            extractProgressText = "Extracting MainOS rootfs... ($files files)"
+                        }
+                    }
+                    delay(300L)
+                }
+            }
+            val resJson = try {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    NativeBridge.nativeExtractFfuProfileFd(pfd.fd, targetDir.absolutePath)
+                } ?: """{"ok":false,"error":"Unable to reopen FFU file descriptor"}"""
+            } catch (e: Exception) {
+                """{"ok":false,"error":"${e.message?.replace("\"", "'") ?: "Extraction failed"}"}"""
+            }
+            isExtractingFfu = false
+            poller.cancel()
+
+            val jo = runCatching { JSONObject(resJson) }.getOrNull()
+            val ok = jo?.optBoolean("ok", false) ?: false
+            val msg = if (ok) {
+                val files = jo?.optLong("filesExtracted", 0L) ?: 0L
+                val mb = (jo?.optLong("bytesWritten", 0L) ?: 0L) / (1024L * 1024L)
+                "Extracted $files files (${mb}MB) → ${targetDir.name}"
+            } else {
+                "Extract failed: ${jo?.optString("error", resJson) ?: resJson}"
+            }
+            withContext(Dispatchers.Main) {
+                extractProgressText = msg
+                if (ok) {
+                    refreshProfileState(targetDir)
+                    Toast.makeText(context, "Profile ${targetDir.name} ready to boot!", Toast.LENGTH_LONG).show()
+                }
                 refreshLogs()
             }
         }
@@ -221,7 +301,10 @@ fun FFUBoxApp() {
         modifier = Modifier
             .fillMaxSize()
             .background(MetroColors.Background)
-            .padding(top = 18.dp)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding()
+            .padding(top = 12.dp)
     ) {
         // Windows Phone Pivot Header
         Column(modifier = Modifier.padding(horizontal = 20.dp)) {
@@ -274,7 +357,7 @@ fun FFUBoxApp() {
                         refreshProfileState()
                         Toast.makeText(
                             context,
-                            if (profilePresent) "Profile rm1085_10586 detected" else "No profile found at filesDir/profiles/rm1085_10586",
+                            if (profilePresent) "Profile ${profileDir.name} detected" else "No profile found in profiles/ (import .ffu or drop in external files)",
                             Toast.LENGTH_SHORT
                         ).show()
                     }
@@ -327,7 +410,15 @@ fun FFUBoxApp() {
     ffuResult?.let { info ->
         FfuInspectDialog(
             info = info,
-            onDismiss = { ffuResult = null }
+            isExtracting = isExtractingFfu,
+            extractProgressText = extractProgressText,
+            onExtractProfile = { startFfuExtraction(info) },
+            onDismiss = {
+                if (!isExtractingFfu) {
+                    ffuResult = null
+                    extractProgressText = null
+                }
+            }
         )
     }
 
@@ -419,7 +510,7 @@ private fun StartPivot(
                     )
                 }
                 Spacer(modifier = Modifier.height(6.dp))
-                Text("rm1085_10586 (W10M 10586)", style = MetroTypography.TileTitle)
+                Text("${profileDir.name} (W10M)", style = MetroTypography.TileTitle)
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = profileDir.absolutePath,
@@ -781,11 +872,14 @@ private fun ConsoleOutputDialog(
 ) {
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = true)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
                 .padding(16.dp)
                 .background(Color(0xFF050505))
                 .border(BorderStroke(2.dp, MetroColors.Accent), RectangleShape)
@@ -833,7 +927,6 @@ private fun ConsoleOutputDialog(
                     .background(Color.Black)
                     .border(BorderStroke(1.dp, MetroColors.TileBorder), RectangleShape)
                     .verticalScroll(rememberScrollState())
-                    .horizontalScroll(rememberScrollState())
                     .padding(10.dp)
             ) {
                 Text(
@@ -848,7 +941,8 @@ private fun ConsoleOutputDialog(
                             append(result.lastError)
                         }
                     },
-                    style = MetroTypography.MonoLog
+                    style = MetroTypography.MonoLog,
+                    softWrap = true
                 )
             }
 
@@ -868,16 +962,23 @@ private fun ConsoleOutputDialog(
 @Composable
 private fun FfuInspectDialog(
     info: FfuInspectResult,
+    isExtracting: Boolean,
+    extractProgressText: String?,
+    onExtractProfile: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val hasMainOs = info.ok && info.partitions.any { it.name.equals("MainOS", ignoreCase = true) }
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = true)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(20.dp)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(16.dp)
                 .background(Color(0xFF050505))
                 .border(BorderStroke(2.dp, MetroColors.Accent), RectangleShape)
                 .padding(16.dp)
@@ -885,7 +986,18 @@ private fun FfuInspectDialog(
             Text("FFU INSPECTOR", style = MetroTypography.SectionHeader)
             Spacer(modifier = Modifier.height(8.dp))
             if (!info.ok) {
-                Text(info.error, style = MetroTypography.TileValue.copy(color = MetroColors.Danger))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(160.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        text = info.error,
+                        style = MetroTypography.MonoLog.copy(color = MetroColors.Danger),
+                        softWrap = true
+                    )
+                }
             } else {
                 Text("Platform ID: ${info.platformId}", style = MetroTypography.TileValue)
                 if (info.osVersion.isNotBlank()) {
@@ -901,7 +1013,7 @@ private fun FfuInspectDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(220.dp)
+                        .height(200.dp)
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
@@ -927,10 +1039,42 @@ private fun FfuInspectDialog(
                         }
                     }
                 }
+                if (extractProgressText != null) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (isExtracting) {
+                            CircularProgressIndicator(
+                                color = MetroColors.Accent,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Text(
+                            text = extractProgressText,
+                            style = MetroTypography.MonoLog.copy(
+                                color = if (extractProgressText.startsWith("Extract failed")) MetroColors.Danger else Color(0xFF7CFC00)
+                            ),
+                            softWrap = true
+                        )
+                    }
+                }
             }
             Spacer(modifier = Modifier.height(12.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                MetroActionChip(label = "close", onClick = onDismiss)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                if (hasMainOs && !isExtracting) {
+                    MetroActionChip(label = "extract profile", onClick = onExtractProfile)
+                    Spacer(modifier = Modifier.width(10.dp))
+                }
+                MetroActionChip(
+                    label = if (isExtracting) "extracting..." else "close",
+                    onClick = { if (!isExtracting) onDismiss() }
+                )
             }
         }
     }

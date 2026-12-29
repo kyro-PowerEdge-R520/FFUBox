@@ -7,6 +7,8 @@
 #include "ffubox/nt32/pe_loader.h"
 #include "ffubox/nt32/ssn_extractor.h"
 #include "ffubox/prep/ffu_parser.h"
+#include "ffubox/prep/fs_extract.h"
+#include "ffubox/prep/profile_manifest.h"
 #include "ffubox/prep/regf_reader.h"
 #include "ffubox/thunk_registry.h"
 #include "ffubox/tier_detect.h"
@@ -21,6 +23,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -41,6 +44,8 @@ std::mutex g_shell_ctl_mutex;
 std::atomic<bool> g_shell_stop_requested{false};
 std::atomic<bool> g_shell_running{false};
 std::atomic<uint32_t> g_shell_frame_count{0};
+std::atomic<uint64_t> g_extract_files_done{0};
+std::atomic<uint64_t> g_extract_bytes_done{0};
 ffubox::nt32::Nt32Kernel* g_active_shell_kernel = nullptr;
 ffubox::nt32::CoreUiHle* g_active_shell_coreui = nullptr;
 
@@ -386,21 +391,7 @@ Java_org_ffubox_app_NativeBridge_nativeRunGuestExe(JNIEnv* env,
     return env->NewStringUTF(oss.str().c_str());
 }
 
-JNIEXPORT jstring JNICALL
-Java_org_ffubox_app_NativeBridge_nativeInspectFfu(JNIEnv* env, jobject /*thiz*/, jstring ffu_path_j) {
-    const std::string ffu_path = JStringToStdString(env, ffu_path_j);
-    if (ffu_path.empty()) {
-        return env->NewStringUTF("{\"ok\":false,\"error\":\"Empty FFU path\"}");
-    }
-
-    ffubox::prep::FfuImageInfo info;
-    std::string err;
-    if (!ffubox::prep::FfuParser::ParseFile(ffu_path, info, &err)) {
-        std::ostringstream oss;
-        oss << "{\"ok\":false,\"error\":\"" << JsonEscape(err.empty() ? "Failed to parse FFU" : err) << "\"}";
-        return env->NewStringUTF(oss.str().c_str());
-    }
-
+std::string FormatFfuInfoJson(const ffubox::prep::FfuImageInfo& info) {
     std::ostringstream oss;
     oss << "{"
         << "\"ok\":true,"
@@ -425,6 +416,202 @@ Java_org_ffubox_app_NativeBridge_nativeInspectFfu(JNIEnv* env, jobject /*thiz*/,
             << "}";
     }
     oss << "]}";
+    return oss.str();
+}
+
+std::string ToLowerAscii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+bool ShellMainOsFilter(const std::string& rel_path) {
+    const std::string lc = ToLowerAscii(rel_path);
+    return lc.rfind("windows/system32/", 0) == 0 ||
+           lc.rfind("windows/systemapps/", 0) == 0 ||
+           lc.rfind("windows/systemresources/", 0) == 0 ||
+           lc.rfind("windows/globalization/", 0) == 0 ||
+           lc.rfind("windows/fonts/", 0) == 0 ||
+           lc.rfind("programs/", 0) == 0 ||
+           lc.rfind("program files/windowsapps/", 0) == 0;
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_ffubox_app_NativeBridge_nativeInspectFfu(JNIEnv* env, jobject /*thiz*/, jstring ffu_path_j) {
+    const std::string ffu_path = JStringToStdString(env, ffu_path_j);
+    if (ffu_path.empty()) {
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"Empty FFU path\"}");
+    }
+
+    ffubox::prep::FfuImageInfo info;
+    std::string err;
+    if (!ffubox::prep::FfuParser::ParseFile(ffu_path, info, &err)) {
+        std::ostringstream oss;
+        oss << "{\"ok\":false,\"error\":\"" << JsonEscape(err.empty() ? "Failed to parse FFU" : err) << "\"}";
+        return env->NewStringUTF(oss.str().c_str());
+    }
+
+    return env->NewStringUTF(FormatFfuInfoJson(info).c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_ffubox_app_NativeBridge_nativeInspectFfuFd(JNIEnv* env, jobject /*thiz*/, jint fd) {
+    if (fd < 0) {
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"Invalid FFU file descriptor\"}");
+    }
+
+    ffubox::prep::FfuImageInfo info;
+    std::string err;
+    if (!ffubox::prep::FfuParser::ParseFd(static_cast<int>(fd), info, &err)) {
+        std::ostringstream oss;
+        oss << "{\"ok\":false,\"error\":\"" << JsonEscape(err.empty() ? "Failed to parse FFU from fd" : err) << "\"}";
+        return env->NewStringUTF(oss.str().c_str());
+    }
+
+    return env->NewStringUTF(FormatFfuInfoJson(info).c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_ffubox_app_NativeBridge_nativeGetExtractProgress(JNIEnv* env, jobject /*thiz*/) {
+    std::ostringstream oss;
+    oss << g_extract_files_done.load(std::memory_order_acquire)
+        << "|" << g_extract_bytes_done.load(std::memory_order_acquire);
+    return env->NewStringUTF(oss.str().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_ffubox_app_NativeBridge_nativeExtractFfuProfileFd(JNIEnv* env,
+                                                           jobject /*thiz*/,
+                                                           jint fd,
+                                                           jstring out_profile_dir_j) {
+    const std::string out_dir = JStringToStdString(env, out_profile_dir_j);
+    if (fd < 0 || out_dir.empty()) {
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"Invalid fd or output profile directory\"}");
+    }
+
+    g_extract_files_done.store(0, std::memory_order_release);
+    g_extract_bytes_done.store(0, std::memory_order_release);
+
+    ffubox::prep::FfuDisk disk;
+    std::string err;
+    if (!disk.OpenFd(static_cast<int>(fd), &err)) {
+        std::ostringstream oss;
+        oss << "{\"ok\":false,\"error\":\"" << JsonEscape(err.empty() ? "Failed to open FFU fd" : err) << "\"}";
+        return env->NewStringUTF(oss.str().c_str());
+    }
+
+    const auto* mainos_part = disk.FindPartition("MainOS");
+    if (!mainos_part) {
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"MainOS partition not found in FFU\"}");
+    }
+
+    ffubox::prep::NtfsVolume ntfs;
+    if (!ntfs.Open(disk, *mainos_part, &err)) {
+        std::ostringstream oss;
+        oss << "{\"ok\":false,\"error\":\"" << JsonEscape("Failed to mount MainOS NTFS: " + err) << "\"}";
+        return env->NewStringUTF(oss.str().c_str());
+    }
+
+    const std::string rootfs_dir = out_dir + "/rootfs";
+    std::error_code ec;
+    std::filesystem::create_directories(rootfs_dir, ec);
+
+    std::vector<std::pair<std::string, std::string>> casefold_entries;
+    ffubox::prep::ExtractStats stats;
+    ffubox::prep::ExtractFilter filter = [](const std::string& rel_path) -> bool {
+        const bool keep = ShellMainOsFilter(rel_path);
+        if (keep) {
+            g_extract_files_done.fetch_add(1, std::memory_order_relaxed);
+        }
+        return keep;
+    };
+
+    ffubox::Logger::Instance().Log(
+        ffubox::LogTag::PREP,
+        "Extracting MainOS shell rootfs -> " + rootfs_dir);
+
+    if (!ntfs.ExtractTree(rootfs_dir, filter, casefold_entries, stats, &err)) {
+        std::ostringstream oss;
+        oss << "{\"ok\":false,\"error\":\"" << JsonEscape("MainOS extraction failed: " + err) << "\"}";
+        return env->NewStringUTF(oss.str().c_str());
+    }
+    g_extract_files_done.store(stats.files_extracted, std::memory_order_release);
+    g_extract_bytes_done.store(stats.bytes_written, std::memory_order_release);
+
+    // Write casefold_index.txt
+    std::sort(casefold_entries.begin(), casefold_entries.end());
+    {
+        std::ofstream cf(out_dir + "/casefold_index.txt", std::ios::trunc);
+        for (const auto& kv : casefold_entries) {
+            cf << kv.first << "\t" << kv.second << "\n";
+        }
+    }
+
+    // Extract SSNs -> ssns.json
+    ffubox::nt32::SsnTable ntdll_ssn;
+    ntdll_ssn.module_name = "ntdll.dll";
+    ffubox::nt32::SsnTable win32u_ssn;
+    win32u_ssn.module_name = "win32u.dll";
+    std::vector<uint8_t> tmp;
+    if (ntfs.ReadFileByPath("Windows/System32/ntdll.dll", tmp, &err)) {
+        ffubox::nt32::ExtractSsnTableFromBuffer(tmp.data(), tmp.size(), "ntdll.dll", ntdll_ssn, &err);
+    }
+    if (ntfs.ReadFileByPath("Windows/System32/win32u.dll", tmp, &err)) {
+        ffubox::nt32::ExtractSsnTableFromBuffer(tmp.data(), tmp.size(), "win32u.dll", win32u_ssn, &err);
+    }
+    {
+        std::ofstream sf(out_dir + "/ssns.json", std::ios::trunc);
+        sf << ffubox::nt32::CombinedSsnTablesToJson(ntdll_ssn, win32u_ssn);
+    }
+
+    // Read Registry metadata -> profile.json
+    std::string os_build = disk.Info().manifest_os_version;
+    std::string profile_id = "RM-1085";
+    if (ntfs.ReadFileByPath("Windows/System32/config/SYSTEM", tmp, &err)) {
+        ffubox::prep::RegfHive sys_hive;
+        if (sys_hive.OpenBuffer(tmp.data(), tmp.size(), &err)) {
+            const auto dti = ffubox::prep::RegfHive::ReadDeviceTargetingInfo(sys_hive);
+            if (!dti.phone_hardware_variant.empty()) {
+                profile_id = dti.phone_hardware_variant;
+            }
+        }
+    }
+    if (ntfs.ReadFileByPath("Windows/System32/config/SOFTWARE", tmp, &err)) {
+        ffubox::prep::RegfHive sw_hive;
+        if (sw_hive.OpenBuffer(tmp.data(), tmp.size(), &err)) {
+            const auto cv = ffubox::prep::RegfHive::ReadCurrentVersion(sw_hive);
+            if (!cv.build_lab_ex.empty()) {
+                os_build = cv.build_lab_ex;
+            } else if (!cv.current_build.empty()) {
+                os_build = cv.current_build;
+            }
+        }
+    }
+    auto profile = ffubox::prep::FindDeviceProfile(profile_id);
+    if (!profile) {
+        profile = ffubox::prep::FindDeviceProfile("RM-1085");
+    }
+    if (profile) {
+        ffubox::prep::WriteProfileManifest(*profile, out_dir, os_build, &err);
+    }
+
+    ffubox::Logger::Instance().Log(
+        ffubox::LogTag::PREP,
+        "Extracted profile " + profile_id + " (" + os_build + "): files=" +
+        std::to_string(stats.files_extracted) + " bytes=" + std::to_string(stats.bytes_written));
+    ffubox::Logger::Instance().Flush();
+
+    std::ostringstream oss;
+    oss << "{"
+        << "\"ok\":true,"
+        << "\"filesExtracted\":" << stats.files_extracted << ","
+        << "\"filesSkipped\":" << stats.files_skipped << ","
+        << "\"filesFailed\":" << stats.files_failed << ","
+        << "\"bytesWritten\":" << stats.bytes_written << ","
+        << "\"profileDir\":\"" << JsonEscape(out_dir) << "\","
+        << "\"platformId\":\"" << JsonEscape(disk.Info().platform_id) << "\","
+        << "\"osVersion\":\"" << JsonEscape(os_build) << "\""
+        << "}";
     return env->NewStringUTF(oss.str().c_str());
 }
 

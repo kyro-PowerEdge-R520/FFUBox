@@ -25,6 +25,9 @@ object NativeBridge {
     ): String
 
     external fun nativeInspectFfu(ffuPath: String): String
+    external fun nativeInspectFfuFd(fd: Int): String
+    external fun nativeExtractFfuProfileFd(fd: Int, outProfileDir: String): String
+    external fun nativeGetExtractProgress(): String
     external fun nativeSetSurface(surface: Surface?)
     external fun nativeStartW10mShell(profileDir: String, enableFastmem: Boolean): String
     external fun nativeStopShell()
