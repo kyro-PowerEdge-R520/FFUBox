@@ -182,6 +182,35 @@ public:
         return false;
     }
 
+    bool EnumSubkeys(const std::string& hive,
+                     const std::string& subkey,
+                     std::vector<std::string>& out_subkeys) const override {
+        auto it = hives_.find(hive);
+        if (it == hives_.end()) {
+            return false;
+        }
+        return it->second.EnumSubkeys(subkey, out_subkeys);
+    }
+
+    bool EnumValues(const std::string& hive,
+                    const std::string& subkey,
+                    std::vector<ValueEntry>& out_values) const override {
+        auto it = hives_.find(hive);
+        if (it == hives_.end()) {
+            return false;
+        }
+        std::vector<ffubox::prep::RegValueEntry> vals;
+        if (!it->second.EnumValues(subkey, vals)) {
+            return false;
+        }
+        out_values.clear();
+        out_values.reserve(vals.size());
+        for (auto& v : vals) {
+            out_values.push_back(ValueEntry{std::move(v.name), v.type, std::move(v.data)});
+        }
+        return true;
+    }
+
 private:
     std::unordered_map<std::string, ffubox::prep::RegfHive> hives_;
 };
@@ -804,6 +833,7 @@ Java_org_ffubox_app_NativeBridge_nativeSetSurface(JNIEnv* env, jobject /*thiz*/,
 JNIEXPORT void JNICALL
 Java_org_ffubox_app_NativeBridge_nativeStopShell(JNIEnv* /*env*/, jobject /*thiz*/) {
     g_shell_stop_requested.store(true, std::memory_order_release);
+    g_shell_frame_count.store(0, std::memory_order_release);
     std::lock_guard<std::mutex> lk(g_shell_ctl_mutex);
     if (g_active_shell_coreui) {
         g_active_shell_coreui->RequestStop();
@@ -823,7 +853,10 @@ Java_org_ffubox_app_NativeBridge_nativeStartW10mShell(JNIEnv* env,
                                                       jobject /*thiz*/,
                                                       jstring profile_dir_j,
                                                       jboolean enable_fastmem_j) {
+    // Reset frame counter immediately before acquiring g_exec_mutex so UI never sees stale counts
+    g_shell_frame_count.store(0, std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_exec_mutex);
+    g_shell_frame_count.store(0, std::memory_order_release);
 
     const std::string profile_dir = JStringToStdString(env, profile_dir_j);
     const bool enable_fastmem = (enable_fastmem_j == JNI_TRUE);
@@ -901,7 +934,8 @@ Java_org_ffubox_app_NativeBridge_nativeStartW10mShell(JNIEnv* env,
         ffubox::nt32::Nt32Kernel kernel(arena, thunks, loader);
         kernel.SetRootfsDir(rootfs_dir);
         kernel.SetOverlayDir(overlay_dir);
-        if (!kernel.Initialize("RM-1085_10586", 10, 0, 10586, enable_fastmem)) {
+        const std::string profile_label = std::filesystem::path(profile_dir).filename().string();
+        if (!kernel.Initialize(profile_label.empty() ? "w10m_10586" : profile_label, 10, 0, 10586, enable_fastmem)) {
             return {false, "Nt32Kernel::Initialize failed."};
         }
         kernel.SetApiSetMap(apiset.RawSectionBytes());
@@ -921,6 +955,23 @@ Java_org_ffubox_app_NativeBridge_nativeStartW10mShell(JNIEnv* env,
             d3d11_hle.SetPresentCallback(
                 [](const uint8_t* bgra, uint32_t w, uint32_t h, uint32_t pcnt) {
                     g_shell_frame_count.store(pcnt, std::memory_order_release);
+                    if (bgra && w > 0 && h > 0 && (pcnt == 1 || pcnt == 10 || pcnt == 28)) {
+                        uint64_t nz = 0;
+                        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(bgra);
+                        const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+                        for (size_t i = 0; i < total; i += 16) {
+                            if ((p32[i] & 0x00FFFFFFu) != 0) ++nz;
+                        }
+                        const uint32_t sx = std::min(w - 1, 250u);
+                        const uint32_t sy = std::min(h - 1, 250u);
+                        const uint8_t* sp = bgra + (static_cast<size_t>(sy) * w + sx) * 4u;
+                        char buf[160];
+                        std::snprintf(buf, sizeof(buf),
+                                      "Present #%u: %ux%u nonzero_sample=%llu tile_rgb=(%u,%u,%u) a=%u",
+                                      pcnt, w, h, static_cast<unsigned long long>(nz * 16),
+                                      sp[2], sp[1], sp[0], sp[3]);
+                        ffubox::Logger::Instance().Log(ffubox::LogTag::LOADER, buf);
+                    }
                     BlitBgraToNativeWindow(bgra, w, h);
                 });
         }

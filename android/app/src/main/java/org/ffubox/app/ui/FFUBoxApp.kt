@@ -3,9 +3,10 @@ package org.ffubox.app.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.SurfaceTexture
 import android.net.Uri
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.Surface
+import android.view.TextureView
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -1131,15 +1132,19 @@ private fun W10mShellDialog(
     onDismiss: () -> Unit
 ) {
     var frameCount by remember { mutableIntStateOf(0) }
+    var currentFps by remember { mutableIntStateOf(0) }
     var statusText by remember { mutableStateOf("Booting Windows 10 Mobile...") }
     var shellError by remember { mutableStateOf<String?>(null) }
     var showLogs by remember { mutableStateOf(false) }
     var liveLogs by remember { mutableStateOf("") }
+    var activeSurface by remember { mutableStateOf<Surface?>(null) }
 
     DisposableEffect(Unit) {
         onDispose {
             runCatching { NativeBridge.nativeStopShell() }
             runCatching { NativeBridge.nativeSetSurface(null) }
+            activeSurface?.release()
+            activeSurface = null
         }
     }
 
@@ -1164,11 +1169,20 @@ private fun W10mShellDialog(
             }
         }
 
+        var prevFrames = 0
+        var prevTimeMs = System.currentTimeMillis()
         while (true) {
             val fc = runCatching { NativeBridge.nativeGetShellFrameCount() }.getOrDefault(0)
+            val nowMs = System.currentTimeMillis()
+            val dtMs = (nowMs - prevTimeMs).coerceAtLeast(1L)
+            if (dtMs >= 1000L) {
+                currentFps = (((fc - prevFrames).coerceAtLeast(0) * 1000L) / dtMs).toInt()
+                prevFrames = fc
+                prevTimeMs = nowMs
+            }
             frameCount = fc
             if (fc > 0 && shellError == null) {
-                statusText = "LIVE • $fc frames • 1440×2560"
+                statusText = "LIVE • $fc frames ($currentFps fps) • 1440×2560"
             }
             if (showLogs) {
                 liveLogs = withContext(Dispatchers.IO) {
@@ -1198,25 +1212,39 @@ private fun W10mShellDialog(
                     .fillMaxSize()
                     .aspectRatio(9f / 16f, matchHeightConstraintsFirst = true),
                 factory = { ctx ->
-                    SurfaceView(ctx).apply {
-                        holder.addCallback(object : SurfaceHolder.Callback {
-                            override fun surfaceCreated(holder: SurfaceHolder) {
-                                runCatching { NativeBridge.nativeSetSurface(holder.surface) }
-                            }
-
-                            override fun surfaceChanged(
-                                holder: SurfaceHolder,
-                                format: Int,
+                    TextureView(ctx).apply {
+                        isOpaque = true
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(
+                                surfaceTexture: SurfaceTexture,
                                 width: Int,
                                 height: Int
                             ) {
-                                runCatching { NativeBridge.nativeSetSurface(holder.surface) }
+                                activeSurface?.release()
+                                val s = Surface(surfaceTexture)
+                                activeSurface = s
+                                runCatching { NativeBridge.nativeSetSurface(s) }
                             }
 
-                            override fun surfaceDestroyed(holder: SurfaceHolder) {
-                                runCatching { NativeBridge.nativeSetSurface(null) }
+                            override fun onSurfaceTextureSizeChanged(
+                                surfaceTexture: SurfaceTexture,
+                                width: Int,
+                                height: Int
+                            ) {
+                                // Geometry is driven by ANativeWindow_setBuffersGeometry(1440, 2560)
                             }
-                        })
+
+                            override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
+                                runCatching { NativeBridge.nativeSetSurface(null) }
+                                activeSurface?.release()
+                                activeSurface = null
+                                return true
+                            }
+
+                            override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) {
+                                // Frame presented
+                            }
+                        }
                     }
                 }
             )
