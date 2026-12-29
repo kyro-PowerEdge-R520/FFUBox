@@ -150,14 +150,13 @@ bool Win32kSubsystem::DispatchSyscall(uint32_t ssn,
             out_name = "NtGdiGetCurrentDpiInfo";
             const GuestAddr out_ptr = ReadArg(ctx, arena, 1);
             if (out_ptr != 0) {
-                // Populate both DPI (96) and DEVICE_SCALE_FACTOR (100 = 1.0x) slots so
-                // SHCore!GetScaleFactorForMonitor never returns 0 (which causes UIXn.dll
-                // pixel-snapping vdiv by 0.0f -> NaN/Inf across all Visual bounds).
+                // RM-1085 (Lumia 950 XL, 1440x2560, 5.7"): 400% scale (360epx width -> 1440px,
+                // 384 DPI = 4 * 96) so the W10M Start grid fills the 1440x2560 viewport.
                 const uint32_t dpi_info[8] = {
-                    96u,  96u,   // +0x00, +0x04: raw/logical DPI
-                    100u, 100u,  // +0x08, +0x0C: scale factor (%)
-                    100u, 100u,  // +0x10, +0x14: min/max/recommended scale (%)
-                    100u, 100u,  // +0x18, +0x1C: current scale (%)
+                    384u, 384u,  // +0x00, +0x04: raw/logical DPI (4.0x)
+                    400u, 400u,  // +0x08, +0x0C: scale factor (%)
+                    100u, 400u,  // +0x10, +0x14: min/max scale (%)
+                    400u, 400u,  // +0x18, +0x1C: recommended/current scale (%)
                 };
                 arena.Write(out_ptr, dpi_info, sizeof(dpi_info));
             }
@@ -176,8 +175,8 @@ bool Win32kSubsystem::DispatchSyscall(uint32_t ssn,
                 case 10: val = 2560; break; // VERTRES
                 case 12: val = 32; break;   // BITSPIXEL
                 case 14: val = 1; break;    // PLANES
-                case 88: val = 96; break;   // LOGPIXELSX
-                case 90: val = 96; break;   // LOGPIXELSY
+                case 88: val = 384; break;  // LOGPIXELSX (400% W10M 1440p)
+                case 90: val = 384; break;  // LOGPIXELSY (400% W10M 1440p)
                 case 117: val = 2560; break;// DESKTOPVERTRES
                 case 118: val = 1440; break;// DESKTOPHORZRES
                 default: val = 0; break;
