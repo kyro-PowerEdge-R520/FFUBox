@@ -2076,24 +2076,36 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
                     append_u16(static_cast<uint16_t>(static_cast<unsigned char>(s[i])));
                 }
             };
-            append_u32(1u); // tileCount = 1
-            // 16B Tile GUID: {11111111-2222-3333-4444-555555555555}
-            static constexpr uint8_t kTileGuid[16] = {
-                0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33,
-                0x44, 0x44, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+            struct TileSpec {
+                uint8_t guid_last;
+                const char* guid_str;
+                const char* aumid;
             };
-            st.data.insert(st.data.end(), kTileGuid, kTileGuid + 16);
-            append_u32(1u); // field_10
-            append_u32(0u); // field_14
-            const char* kAumid = "Microsoft.WindowsStore_8wekyb3d8bbwe!App";
-            append_wstr(kAumid); // str1
-            append_wstr(kAumid); // str2
-            append_wstr(kAumid); // str3
-            // str4: 7-token colon-delimited activator string parsed by ApplicationActivator::Parse
-            append_wstr("MODERNAPP:Microsoft.WindowsStore_8wekyb3d8bbwe!App:App:0:0:{11111111-2222-3333-4444-555555555555}:0");
-            append_u32(0u); // blob1 len
-            append_u32(0u); // blob2 len
-            append_u32(0u); // blob3 len
+            static constexpr TileSpec kTiles[] = {
+                {0x51, "{11111111-2222-3333-4444-555555555551}", "Microsoft.WindowsStore_8wekyb3d8bbwe!App"},
+                {0x52, "{11111111-2222-3333-4444-555555555552}", "Microsoft.WindowsPhone_8wekyb3d8bbwe!App"},
+                {0x53, "{11111111-2222-3333-4444-555555555553}", "Microsoft.Messaging_8wekyb3d8bbwe!App"},
+                {0x54, "{11111111-2222-3333-4444-555555555554}", "Microsoft.WindowsCamera_8wekyb3d8bbwe!App"},
+            };
+            append_u32(static_cast<uint32_t>(sizeof(kTiles) / sizeof(kTiles[0]))); // tileCount = 4
+            for (const auto& t : kTiles) {
+                uint8_t guid[16] = {
+                    0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33,
+                    0x44, 0x44, 0x55, 0x55, 0x55, 0x55, 0x55, t.guid_last,
+                };
+                st.data.insert(st.data.end(), guid, guid + 16);
+                append_u32(1u); // field_10
+                append_u32(0u); // field_14
+                append_wstr(t.aumid); // str1
+                append_wstr(t.aumid); // str2
+                append_wstr(t.aumid); // str3
+                // str4: 7-token colon-delimited activator string parsed by ApplicationActivator::Parse
+                std::string act = std::string("MODERNAPP:") + t.aumid + ":App:0:0:" + t.guid_str + ":0";
+                append_wstr(act.c_str());
+                append_u32(0u); // blob1 len
+                append_u32(0u); // blob2 len
+                append_u32(0u); // blob3 len
+            }
             std::lock_guard<std::mutex> lk(mutex_);
             streams_[fake] = std::move(st);
         }
@@ -2102,7 +2114,7 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         }
         std::ostringstream oss;
         oss << "[HLE-COM]   -> TileDataModelSvc_4661::vtable[5] created fake TileDataModelStream=0x"
-            << std::hex << fake << " (tileCount=1) -> *0x" << out_ptr << " (S_OK)";
+            << std::hex << fake << " (tileCount=4) -> *0x" << out_ptr << " (S_OK)";
         Logger::Instance().Log(LogTag::THUNK, oss.str());
         std::fprintf(stderr, "  %s\n", oss.str().c_str());
         tc.SetReturnU32(S_OK);
@@ -2186,14 +2198,86 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
         // Windows.Internal.StateRepository.TileDataLayer.AppInfo statics::vtable[6]
         // Called from VEEventDispatcher.dll+0x1c494:
         //   (this [r0], user1 [r1], user2 [r2], HSTRING aumid [r3],
-        //    out0 [sp+0], out1 [sp+4], outHstr1 [sp+8], out3 [sp+c],
-        //    outHstr2 [sp+10], out5 [sp+14], out6 [sp+18], out7 [sp+1c])
-        for (uint32_t i = 4; i <= 11; ++i) {
-            const GuestAddr out_va = tc.ReadArgU32(i);
-            if (out_va != 0) {
-                tc.Arena().WriteValue(out_va, static_cast<uint32_t>(0));
+        //    out0 [sp+0] (&r5+0x08, u32), outGuid [sp+4] (&r5+0x0c, 16B GUID),
+        //    outHstr1 [sp+8] (&r5+0x38, HSTRING), out3 [sp+c] (&r5+0x20, u64),
+        //    outHstr2 [sp+10] (&r5+0x30, HSTRING), out5 [sp+14] (&r5+0x3c, u32),
+        //    out6 [sp+18] (&r5+0x28, u64), out7 [sp+1c] (&r5+0x40, u32))
+        std::string aumid_ascii;
+        if (a3 != 0) {
+            uint32_t hlen = 0;
+            GuestAddr hbuf = 0;
+            if (tc.Arena().ReadValue(a3 + 4u, hlen) && tc.Arena().ReadValue(a3 + 16u, hbuf) &&
+                hbuf != 0 && hlen > 0 && hlen < 256u) {
+                aumid_ascii.reserve(hlen);
+                for (uint32_t i = 0; i < hlen; ++i) {
+                    uint16_t ch = 0;
+                    tc.Arena().ReadValue(hbuf + i * 2u, ch);
+                    aumid_ascii.push_back((ch >= 0x20 && ch < 0x7f) ? static_cast<char>(ch) : '?');
+                }
             }
         }
+        const char* display_name = "Store";
+        const char* pkg_family = "Microsoft.WindowsStore_8wekyb3d8bbwe";
+        uint8_t guid_last = 0x51;
+        if (aumid_ascii.find("Phone") != std::string::npos) {
+            display_name = "Phone";
+            pkg_family = "Microsoft.WindowsPhone_8wekyb3d8bbwe";
+            guid_last = 0x52;
+        } else if (aumid_ascii.find("Messaging") != std::string::npos) {
+            display_name = "Messaging";
+            pkg_family = "Microsoft.Messaging_8wekyb3d8bbwe";
+            guid_last = 0x53;
+        } else if (aumid_ascii.find("Camera") != std::string::npos) {
+            display_name = "Camera";
+            pkg_family = "Microsoft.WindowsCamera_8wekyb3d8bbwe";
+            guid_last = 0x54;
+        }
+
+        auto make_fast_hstring = [&](const char* s) -> GuestAddr {
+            const uint32_t cch = static_cast<uint32_t>(std::strlen(s));
+            const uint32_t header_sz = 24u;
+            const uint32_t str_sz = (cch + 1u) * 2u;
+            const GuestAddr va = AllocMsgBuffer(header_sz + str_sz);
+            if (va == 0) return 0;
+            const GuestAddr str_va = va + header_sz;
+            // HSTRING_HEADER: flags=1 (HSTRING_REFERENCE_FLAG -> WindowsDeleteString is a no-op)
+            tc.Arena().WriteValue(va + 0u, static_cast<uint32_t>(1u));
+            tc.Arena().WriteValue(va + 4u, cch);
+            tc.Arena().WriteValue(va + 8u, static_cast<uint32_t>(0u));
+            tc.Arena().WriteValue(va + 12u, static_cast<uint32_t>(0u));
+            tc.Arena().WriteValue(va + 16u, str_va);
+            tc.Arena().WriteValue(va + 20u, static_cast<uint32_t>(0u));
+            for (uint32_t i = 0; i <= cch; ++i) {
+                const uint16_t ch = (i < cch) ? static_cast<uint16_t>(static_cast<unsigned char>(s[i])) : 0u;
+                tc.Arena().WriteValue(str_va + i * 2u, ch);
+            }
+            return va;
+        };
+
+        const GuestAddr out0 = tc.ReadArgU32(4);
+        const GuestAddr out_guid = tc.ReadArgU32(5);
+        const GuestAddr out_hstr1 = tc.ReadArgU32(6);
+        const GuestAddr out3 = tc.ReadArgU32(7);
+        const GuestAddr out_hstr2 = tc.ReadArgU32(8);
+        const GuestAddr out5 = tc.ReadArgU32(9);
+        const GuestAddr out6 = tc.ReadArgU32(10);
+        const GuestAddr out7 = tc.ReadArgU32(11);
+
+        if (out0 != 0) tc.Arena().WriteValue(out0, static_cast<uint32_t>(1u));
+        if (out_guid != 0) {
+            const uint8_t guid[16] = {
+                0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33,
+                0x44, 0x44, 0x55, 0x55, 0x55, 0x55, 0x55, guid_last,
+            };
+            tc.Arena().WriteDirect(out_guid, guid, sizeof(guid));
+        }
+        if (out_hstr1 != 0) tc.Arena().WriteValue(out_hstr1, make_fast_hstring(display_name));
+        if (out3 != 0) tc.Arena().WriteValue(out3, static_cast<uint64_t>(0u));
+        if (out_hstr2 != 0) tc.Arena().WriteValue(out_hstr2, make_fast_hstring(pkg_family));
+        if (out5 != 0) tc.Arena().WriteValue(out5, static_cast<uint32_t>(0u));
+        if (out6 != 0) tc.Arena().WriteValue(out6, static_cast<uint64_t>(0u));
+        if (out7 != 0) tc.Arena().WriteValue(out7, static_cast<uint32_t>(0u));
+
         tc.SetReturnU32(S_OK);
         return;
     }

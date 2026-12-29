@@ -1836,3 +1836,27 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - Real StartHost UI chrome/glyphs are now visible on top of the background (`unique_rgb_colors=14`, `DrawIndexed=7`), all without any fake visual fallbacks. Next sprint can populate `StateRepoAppInfoStatics::vtable[6]` (`VEEventDispatcher.dll+0x1c496`) with real tile display names, accent colors (`#FF0078D7`), and logos to render full colored Start tiles.
+
+
+---
+
+## 70. Phase 5C.61 — Real DXGI Frame-Latency VSync (`Present=277`, `DrawIndexed=285`) & Colored Multi-Tile Start Grid (`#3E65FF`, 40,000 px)
+
+### 1. Root-Cause Investigation & Findings
+- **Real VSync / Frame-Completion (`UIXRender.dll+0x3f688..+0x3f708`, `+0x41324`, `+0x48cb4`, `+0x49464`)**:
+  - `UIXRender` queries `IDXGISwapChain2::GetFrameLatencyWaitableObject()` (`vtable[33]`), consumes its initial signal (`WaitForSingleObject(h, 0)`), duplicates it, registers the duplicate with `ICoreUI::vtable[33]` (`RegisterHandle(h, UIXRender.dll+0x48cb5, ctx)`), and closes the original returned handle.
+  - Previously, `D3D11Hle` returned its internal handle directly (which `NtClose` invalidated), never signaled it in `PerformPresent`, and `ICoreUI::vtable[33]` was unimplemented — causing `[r6+0x434]+0x58` to stay stuck at `1` after `Present #2`.
+  - **Fix Applied** ([nt_kernel.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/nt_kernel.h), [nt_kernel.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/nt_kernel.cpp), [d3d11_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/d3d11_hle.cpp), [coreui_hle.h](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/include/ffubox/nt32/coreui_hle.h), [coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+    - Added `DuplicateSyntheticHandle`, `SignalSyntheticEvent`, and `TryConsumeSignaledEvent` to `Nt32Kernel`.
+    - Changed `IDXGISwapChain2::GetFrameLatencyWaitableObject` to use an auto-reset event kept alive internally, returning a duplicate to the caller, and signaled it at the end of `D3D11Hle::PerformPresent`.
+    - Implemented `ICoreUI::vtable[33]` (`RegisterHandle`) and `vtable[34]` (`UnregisterHandle`), dispatching signaled wait handles in `CoreUiHle::HandlePopDispatchTask`, and removed the hardcoded `Tick #140/#200` `f434_58` pokes.
+- **Multi-Tile Start Grid & `StateRepoAppInfoStatics::vtable[6]`** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Serialized 4 distinct `MODERNAPP` tiles (Store, Phone, Messaging, Camera) in `TileDataModelSvc_4661::vtable[5]`, and populated `StateRepoAppInfoStatics::vtable[6]` (`VEEventDispatcher.dll+0x1c496`) with per-tile 16-byte GUIDs and fast-pass `HSTRING`s (`flags=1`, safe for `WindowsDeleteString`) for display names and package family names.
+
+### 2. Results (`./scripts/check_shell.sh`)
+- `StartHost.exe`: `exit=0x0`, `faults=0`, `syscalls=11822`, `unimpl_nt=1`.
+- `D3D11Hle`: **`Present=277`**, **`DrawIndexed=285`**, **`RTVs/SRVs=273/2`**, **`VS/PS=2/2`**, **`finite_vb=yes (20)`**, **`finite_cb0=yes (20)`**, **`nonzero_px=3686400`**, **`ppm=1440x2560`**, `unique_rgb_colors=14` (strided `/16`; **21 exact unique RGB colors** in `/tmp/ffubox_starthost_frame.ppm`).
+- Visual verification: 4 real 100×100 Windows accent blue (**`RGB(62, 101, 255)` / `#3E65FF`**, **40,000 px**) Start tiles arranged in a 3+1 Start screen grid (`(566,28)..(872,232)`) above the dynamically shifted `All apps ->` UI (`y=252..266`, anti-aliased white/gray glyphs).
+
+### 3. Next Blocker
+- StartHost now continuously presents frames via real DXGI waitable-object VSync and renders a colored 4-tile Start grid with `All apps ->` chrome. Next sprint can wire tile logo/icon bitmaps (`TileDataModelItem` / `AppxManifest` assets), tile text labels, and touch/pointer input routing to launch pinned apps.
