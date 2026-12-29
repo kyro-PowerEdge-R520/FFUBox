@@ -1860,3 +1860,32 @@ Decoded the `_DataTable.uib` string/property tables and UIB bytecode of `UIXMobi
 
 ### 3. Next Blocker
 - StartHost now continuously presents frames via real DXGI waitable-object VSync and renders a colored 4-tile Start grid with `All apps ->` chrome. Next sprint can wire tile logo/icon bitmaps (`TileDataModelItem` / `AppxManifest` assets), tile text labels, and touch/pointer input routing to launch pinned apps.
+
+
+---
+
+## 71. Phase 5C.62 — 400% W10M DPI Scaling, Colored Tile TLV Labels (`unique_rgb_colors=70`), Premultiplied Alpha Fix & VSync Backpressure
+
+### 1. Root-Cause Investigation & Findings
+- **W10M 1440p DPI Scaling (`NtGdiGetCurrentDpiInfo` / `NtGdiGetDeviceCaps`)** ([win32k.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/win32k.cpp)):
+  - Raised `NtGdiGetCurrentDpiInfo` from `100%` (`96 DPI`) to `400%` (`384 DPI`, canonical Lumia 950 XL 360epx -> 1440px scale) and matched `LOGPIXELSX/Y = 384`.
+  - The 4 Start tiles scaled cleanly from 100×100 to **400×400** (`640,000 px`), filling `x=104..1336` across the `1440x2560` viewport with symmetric 104px margins.
+- **Tile Labels & Per-Tile Colors (`VEEventDispatcher.dll+0x23290` TLV + `StartMenu.dll` `TilePropertyId`)** ([coreui_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/coreui_hle.cpp)):
+  - Decoded `VEEventDispatcher.dll+0x23290`'s packed TLV property bag (`blob1`: `{ uint32_t padded_size, uint32_t prop_id, wchar_t val[] }`) and `StartMenu.dll`'s `TilePropertyId` enum (`0x000f00bb` `DisplayName`, `0x000f00bd` `ShortName`, `0x000f003a` `BackgroundColor`, `0x000f0056` `ForegroundText`, `0x020f0057` `ShowName`, `0x020f0001` `BackgroundImageUri`).
+  - Serialized distinct accent colors (`#0078D7`, `#107C10`, `#E81123`, `#881798`) and labels (`Store`, `Cortana`, `File Explorer`, `Camera`) into `blob1`, triggering real `dwrite.dll` glyph textures (`111x37`, `167x37`, `256x49`) inside every tile.
+- **Premultiplied Alpha Blending & VSync Display Callback Pacing** ([d3d11_hle.cpp](file:///Users/kyro/Downloads/FFUBox/kernel_nt32/src/d3d11_hle.cpp)):
+  - Fixed `D3D11Hle::RasterizeDrawLocked` so populated SRV textures (`has_nonzero_data == true`) always apply alpha and skip `sa <= 0.001f` transparent glyph background pixels using premultiplied src-over blending (`src + dst * (1 - a)`), eliminating white boxes around tile text.
+  - Verified `core/src/jni_bridge.cpp` (currently CLI-only `nativeRunGuestExe`; `ANativeWindow` shell streaming is next) and moved `SignalSyntheticEvent(sc.waitable_event_handle)` in `PerformPresent` to fire *after* `present_cb_` returns (outside `mutex_`) so display surface swaps naturally pace VSync backpressure without starving the UI thread.
+
+### 2. Results (`./scripts/check_shell.sh`)
+- `StartHost.exe`: `exit=0x0`, `faults=0`, `syscalls=13798`, `unimpl_nt=2`.
+- `D3D11Hle`: **`Present=323`**, **`DrawIndexed=334`**, **`RTVs/SRVs=319/2`**, **`VS/PS=2/2`**, **`finite_vb=yes (20)`**, **`finite_cb0=yes (20)`**, **`nonzero_px=3686400`**, **`ppm=1440x2560`**, **`unique_rgb_colors=70`** (strided `/16`; **82 exact unique RGB colors**).
+- Tile bounding boxes in `/tmp/ffubox_starthost_frame.ppm`:
+  - Tile 0 (`Cortana`, `#107C10` green): `(104, 112)..(504, 512)`
+  - Tile 1 (`File Explorer`, `#E81123` red): `(520, 112)..(920, 512)`
+  - Tile 2 (`Camera`, `#881798` purple): `(936, 112)..(1336, 512)`
+  - Tile 3 (`Store`, `#0078D7` blue): `(104, 528)..(504, 928)`
+  - `All apps ->` chrome: `(104..1336, 1008..1068)`
+
+### 3. Next Blocker
+- All 4 scaled colored Start tiles now render with crisp Segoe UI `dwrite.dll` labels at 400% DPI. Next sprint can wire `ANativeWindow` / Vulkan surface presentation in `core/src/jni_bridge.cpp`, load PNG tile icons via WIC (`windowscodecs.dll` / `ms-appx:///`), and route touch/pointer input into `StartHost.exe`.

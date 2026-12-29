@@ -770,10 +770,6 @@ void D3D11Hle::PerformPresent(SwapChainState& sc,
         }
     }
 
-    if (sc.waitable_event_handle != 0) {
-        kernel_->SignalSyntheticEvent(sc.waitable_event_handle);
-    }
-
     if (summary.present_index <= 10 || (summary.present_index % 60) == 0) {
         std::ostringstream oss;
         oss << "[HLE-GFX] Present" << (is_present1 ? "1" : "")
@@ -806,6 +802,12 @@ void D3D11Hle::PerformPresent(SwapChainState& sc,
 
     if (cb_copy && bb_data != nullptr) {
         cb_copy(bb_data, bb_w, bb_h, summary.present_index);
+    }
+
+    // Signal DXGI frame-latency waitable object after the display callback completes
+    // so Android ANativeWindow / surface presentation naturally paces VSync backpressure.
+    if (sc.waitable_event_handle != 0) {
+        kernel_->SignalSyntheticEvent(sc.waitable_event_handle);
     }
 }
 
