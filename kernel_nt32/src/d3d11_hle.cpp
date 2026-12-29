@@ -592,7 +592,7 @@ void D3D11Hle::RasterizeDrawLocked(bool indexed, uint32_t count, uint32_t start,
                 float b = w0 * v0.b + w1 * v1.b + w2 * v2.b;
                 float a = w0 * v0.a + w1 * v1.a + w2 * v2.a;
 
-                if (srv_tex != nullptr && has_uv) {
+                if (srv_tex != nullptr && has_uv && srv_tex->has_nonzero_data) {
                     const float u = std::clamp(w0 * v0.u + w1 * v1.u + w2 * v2.u, 0.0f, 1.0f);
                     const float v = std::clamp(w0 * v0.v + w1 * v1.v + w2 * v2.v, 0.0f, 1.0f);
                     const uint32_t tx = std::min(srv_tex->width - 1, static_cast<uint32_t>(u * (srv_tex->width - 1)));
@@ -604,25 +604,27 @@ void D3D11Hle::RasterizeDrawLocked(bool indexed, uint32_t count, uint32_t start,
                         const float sg = srv_tex->pixels[toff + 1] / 255.0f;
                         const float sb = srv_tex->pixels[toff + (srv_bgra ? 0 : 2)] / 255.0f;
                         const float sa = srv_tex->pixels[toff + 3] / 255.0f;
-                        if (sa > 0.0f || sr > 0.0f || sg > 0.0f || sb > 0.0f) {
-                            r *= sr; g *= sg; b *= sb; a *= sa;
-                        }
+                        r *= sr; g *= sg; b *= sb; a *= sa;
                     }
                 }
 
-                uint8_t* dst = row + static_cast<size_t>(x) * 4u;
                 const float sa_clamp = std::clamp(a, 0.0f, 1.0f);
+                if (sa_clamp <= 0.001f) continue;
+
+                uint8_t* dst = row + static_cast<size_t>(x) * 4u;
                 float out_r = r, out_g = g, out_b = b, out_a = sa_clamp;
-                if (sa_clamp > 0.0f && sa_clamp < 0.999f) {
+                if (sa_clamp < 0.999f) {
                     const float dr = dst[is_bgra ? 2 : 0] / 255.0f;
                     const float dg = dst[1] / 255.0f;
                     const float db = dst[is_bgra ? 0 : 2] / 255.0f;
                     const float da = dst[3] / 255.0f;
                     const float inv_a = 1.0f - sa_clamp;
-                    out_r = r * sa_clamp + dr * inv_a;
-                    out_g = g * sa_clamp + dg * inv_a;
-                    out_b = b * sa_clamp + db * inv_a;
-                    out_a = sa_clamp + da * inv_a;
+                    // UIXRender/DWrite textures are premultiplied BGRA; src-over = src + dst * (1 - a)
+                    // (clamped to [0,1] so straight-alpha inputs remain well-behaved).
+                    out_r = std::min(1.0f, r + dr * inv_a);
+                    out_g = std::min(1.0f, g + dg * inv_a);
+                    out_b = std::min(1.0f, b + db * inv_a);
+                    out_a = std::min(1.0f, sa_clamp + da * inv_a);
                 }
                 const uint8_t b0 = FloatToU8(is_bgra ? out_b : out_r);
                 const uint8_t b1 = FloatToU8(out_g);

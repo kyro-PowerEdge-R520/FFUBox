@@ -2087,16 +2087,16 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             static constexpr TileSpec kTiles[] = {
                 {0x51, "{11111111-2222-3333-4444-555555555551}",
                  "Microsoft.WindowsStore_8wekyb3d8bbwe!App", "Store", "#FF0078D7",
-                 "file:///C:/Windows/SystemApps/Microsoft.LockApp_cw5n1h2txyewy/Assets/Logo.scale-100.png"},
+                 "C:\\Windows\\SystemApps\\Microsoft.LockApp_cw5n1h2txyewy\\Assets\\Logo.scale-100.png"},
                 {0x52, "{11111111-2222-3333-4444-555555555552}",
                  "Microsoft.Windows.Cortana_cw5n1h2txyewy!CortanaUI", "Cortana", "#FF107C10",
-                 "file:///C:/Windows/SystemApps/Microsoft.Windows.Cortana_cw5n1h2txyewy/Assets/Icons/MediumTile.scale-150.png"},
+                 "C:\\Windows\\SystemApps\\Microsoft.Windows.Cortana_cw5n1h2txyewy\\Assets\\Icons\\MediumTile.scale-150.png"},
                 {0x53, "{11111111-2222-3333-4444-555555555553}",
                  "Microsoft.Windows.FileExplorer_cw5n1h2txyewy!App", "File Explorer", "#FFE81123",
-                 "file:///C:/Windows/SystemApps/Microsoft.Windows.FileExplorer_cw5n1h2txyewy/Assets/SquareTile150x150.scale-400.png"},
+                 "C:\\Windows\\SystemApps\\Microsoft.Windows.FileExplorer_cw5n1h2txyewy\\Assets\\SquareTile150x150.scale-400.png"},
                 {0x54, "{11111111-2222-3333-4444-555555555554}",
                  "Microsoft.WindowsCamera_8wekyb3d8bbwe!App", "Camera", "#FF881798",
-                 "file:///C:/Windows/SystemApps/Microsoft.Windows.FileExplorer_cw5n1h2txyewy/Assets/PPIRemovableStorageDevicesSquareTile150x150.scale-400.png"},
+                 "C:\\Windows\\SystemApps\\Microsoft.Windows.FileExplorer_cw5n1h2txyewy\\Assets\\PPIRemovableStorageDevicesSquareTile150x150.scale-400.png"},
             };
             auto append_tlv = [](std::vector<uint8_t>& blob, uint32_t prop_id, const char* val) {
                 const uint32_t cch = static_cast<uint32_t>(std::strlen(val));
