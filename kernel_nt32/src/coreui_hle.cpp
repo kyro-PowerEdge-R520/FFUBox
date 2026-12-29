@@ -19,6 +19,7 @@ constexpr GuestAddr kDispatchLoopVa    = kFakeComPoolBase + 0x200u;
 constexpr GuestAddr kAgileResolveVa    = kFakeComPoolBase + 0x240u;
 constexpr GuestAddr kAgileAddRefVa     = kFakeComPoolBase + 0x280u;
 constexpr GuestAddr kTailCallTrampVa   = kFakeComPoolBase + 0x2C0u;
+constexpr GuestAddr kObjCollQiFallbackVa = kFakeComPoolBase + 0x2E0u;
 constexpr uint32_t  kComObjPoolEndOff  = 0x000A0000u; // 0x7FB21000..0x7FBBFFFF
 constexpr GuestAddr kMsgBufPoolBase    = 0x7A000000u; // Dedicated 16 MB CoreUI message/shared buffer pool
 constexpr uint32_t  kMsgBufPoolSize    = 0x01000000u; // 16 MB (0x7A000000..0x7AFFFFFF) to avoid ring-wrap clobbering in-flight/shared buffers
@@ -419,13 +420,13 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                             arena_->ReadValue(r1 + 0x98, r1_98);
                             if (r1_14 != 0) arena_->ReadValue(r1_14 + 0x4c, r1_14_4c);
                         }
-                        static uint32_t s_last_r1_14_4c = 0;
-                        if (f240 != f244) {
+                        const bool valid_win_sz = (w38 > 0 && w38 <= 4096u && h3c > 0 && h3c <= 4096u);
+                        if (valid_win_sz && f240 != f244) {
                             arena_->WriteValue(r6 + 0xf4, f240);
                             if (r3_444 != 0 && (dirty4c & 0x1u) == 0) {
                                 arena_->WriteValue(r3_444 + 0x4c, static_cast<uint8_t>(dirty4c | 0x1u));
                             }
-                            s_last_r1_14_4c = r1_14_4c;
+                            last_r1_14_4c_ = r1_14_4c;
                             std::ostringstream oss;
                             oss << "[HLE-DISPATCH] Tick #" << std::dec << tick_num
                                 << " cleared UIXRender sync gate [r6+0xf4] 0x" << std::hex
@@ -437,9 +438,9 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                                 << " r1_14_4c=" << std::dec << r1_14_4c;
                             Logger::Instance().Log(LogTag::THUNK, oss.str());
                             std::fprintf(stderr, "  %s\n", oss.str().c_str());
-                        } else if (r1_14_4c > 0 && r3_444 != 0 &&
-                                   ((dirty4c & 0x1u) == 0 || r1_14_4c != s_last_r1_14_4c)) {
-                            s_last_r1_14_4c = r1_14_4c;
+                        } else if (valid_win_sz && r1_14_4c > 0 && r3_444 != 0 &&
+                                   ((dirty4c & 0x1u) == 0 || r1_14_4c != last_r1_14_4c_)) {
+                            last_r1_14_4c_ = r1_14_4c;
                             arena_->WriteValue(r3_444 + 0x4c, static_cast<uint8_t>(dirty4c | 0x1u));
                             if ((f440 & 0x18u) != 0x18u) {
                                 arena_->WriteValue(r6 + 0x440, static_cast<uint8_t>(f440 | 0x18u));
@@ -459,7 +460,14 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                             std::ostringstream sample;
                             uint32_t root_vt = 0;
                             arena_->ReadValue(r1_14 + 0x00, root_vt);
-                            uint32_t uix_base = (root_vt >= 0x2128u) ? (root_vt - 0x2128u) : 0;
+                            uint32_t uix_base = 0;
+                            for (const auto& img : kernel_->MappedImages()) {
+                                if (img.name.find("UIXRender.dll") != std::string::npos ||
+                                    img.name.find("uixrender.dll") != std::string::npos) {
+                                    uix_base = img.base;
+                                    break;
+                                }
+                            }
                             while (!stack.empty() && total_nodes < 256) {
                                 uint32_t n = stack.back();
                                 stack.pop_back();
@@ -519,78 +527,6 @@ void CoreUiHle::HandlePopDispatchTask(ThunkCallContext& tc) {
                             oss << " }" << sample.str();
                             Logger::Instance().Log(LogTag::THUNK, oss.str());
                             std::fprintf(stderr, "  %s\n", oss.str().c_str());
-
-                            // Phase 5C.55: also inspect UIXn.dll g_UISession (+0x1c9968) to see
-                            // exact runtime values of DeviceReady (+0x20), UIHost (+0x54),
-                            // Stage (+0x20), RenderWindow (+0x28), and RootViewItem (+0x44).
-                            GuestAddr uixn_base = 0;
-                            for (const auto& img : kernel_->MappedImages()) {
-                                if (img.name.find("UIXn.dll") != std::string::npos ||
-                                    img.name.find("uixn.dll") != std::string::npos) {
-                                    uixn_base = img.base;
-                                    break;
-                                }
-                            }
-                            if (uixn_base != 0) {
-                                uint32_t app = 0;
-                                arena_->ReadValue(uixn_base + 0x1c9968u, app);
-                                uint8_t dev_ready = 0, d30 = 0, d38 = 0, d40 = 0;
-                                uint32_t uihost = 0, stage = 0, rw = 0, root_vi = 0;
-                                uint8_t uh2d = 0, uh71 = 0, uh72 = 0;
-                                uint32_t st24 = 0, rw_w = 0, rw_h = 0, vi3c = 0, vi40 = 0, vi4c = 0;
-                                uint8_t st28 = 0, rwc9 = 0, rwcf = 0, rwd0 = 0, rwd1 = 0;
-                                if (app != 0) {
-                                    arena_->ReadValue(app + 0x20, dev_ready);
-                                    arena_->ReadValue(app + 0x30, d30);
-                                    arena_->ReadValue(app + 0x38, d38);
-                                    arena_->ReadValue(app + 0x40, d40);
-                                    arena_->ReadValue(app + 0x54, uihost);
-                                }
-                                if (uihost != 0) {
-                                    arena_->ReadValue(uihost + 0x20, stage);
-                                    arena_->ReadValue(uihost + 0x28, rw);
-                                    arena_->ReadValue(uihost + 0x2d, uh2d);
-                                    arena_->ReadValue(uihost + 0x71, uh71);
-                                    arena_->ReadValue(uihost + 0x72, uh72);
-                                }
-                                if (stage != 0) {
-                                    arena_->ReadValue(stage + 0x24, st24);
-                                    arena_->ReadValue(stage + 0x28, st28);
-                                    arena_->ReadValue(stage + 0x44, root_vi);
-                                }
-                                if (rw != 0) {
-                                    arena_->ReadValue(rw + 0xa0, rw_w);
-                                    arena_->ReadValue(rw + 0xa4, rw_h);
-                                    arena_->ReadValue(rw + 0xc9, rwc9);
-                                    arena_->ReadValue(rw + 0xcf, rwcf);
-                                    arena_->ReadValue(rw + 0xd0, rwd0);
-                                    arena_->ReadValue(rw + 0xd1, rwd1);
-                                }
-                                if (root_vi != 0) {
-                                    arena_->ReadValue(root_vi + 0x3c, vi3c);
-                                    arena_->ReadValue(root_vi + 0x40, vi40);
-                                    arena_->ReadValue(root_vi + 0x4c, vi4c);
-                                }
-                                std::ostringstream uoss;
-                                uoss << "[HLE-DISPATCH] Tick #500 UIXn app=0x" << std::hex << app
-                                     << " devReady=" << std::dec << static_cast<uint32_t>(dev_ready)
-                                     << " dirty(30/38/40)=" << static_cast<uint32_t>(d30) << "/"
-                                     << static_cast<uint32_t>(d38) << "/" << static_cast<uint32_t>(d40)
-                                     << " uihost=0x" << std::hex << uihost
-                                     << " (2d/71/72=" << std::dec << static_cast<uint32_t>(uh2d) << "/"
-                                     << static_cast<uint32_t>(uh71) << "/" << static_cast<uint32_t>(uh72) << ")"
-                                     << " rw=0x" << std::hex << rw
-                                     << " (" << std::dec << rw_w << "x" << rw_h
-                                     << " c9/cf/d0/d1=" << static_cast<uint32_t>(rwc9) << "/"
-                                     << static_cast<uint32_t>(rwcf) << "/" << static_cast<uint32_t>(rwd0)
-                                     << "/" << static_cast<uint32_t>(rwd1) << ")"
-                                     << " stage=0x" << std::hex << stage
-                                     << " (24=0x" << st24 << " 28=" << std::dec << static_cast<uint32_t>(st28)
-                                     << " rootVI=0x" << std::hex << root_vi
-                                     << " vi3c/40/4c=0x" << vi3c << "/0x" << vi40 << "/0x" << vi4c << ")";
-                                Logger::Instance().Log(LogTag::THUNK, uoss.str());
-                                std::fprintf(stderr, "  %s\n", uoss.str().c_str());
-                            }
                         }
                     }
                 }
@@ -745,8 +681,10 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
                 tc.Arena().ReadValue(vtbl_va + 0x0Cu, slot3_fn);
                 const std::string vtbl_sym = kernel_->SymbolizeAddress(vtbl_va);
                 const std::string slot3_sym = kernel_->SymbolizeAddress(slot3_fn & ~1u);
-                if (vtbl_sym.rfind("StartMenu.dll+", 0) == 0 &&
-                    slot3_sym == "StartMenu.dll+0x7aae0") {
+                const bool in_startmenu =
+                    (vtbl_sym.rfind("StartMenu.dll+", 0) == 0 || vtbl_sym.rfind("startmenu.dll+", 0) == 0) &&
+                    (slot3_sym.rfind("StartMenu.dll+", 0) == 0 || slot3_sym.rfind("startmenu.dll+", 0) == 0);
+                if (in_startmenu) {
                     tc.Arena().WriteValue(p_unk + 0x14u, caller_tid);
                     std::ostringstream oss;
                     oss << "[HLE-COM] IAgileReference::Resolve STA handoff pUnk=0x"
@@ -2547,8 +2485,9 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
             if (tc.Arena().Read(item, &vtbl, 4) == STATUS_SUCCESS && vtbl != 0 &&
                 tc.Arena().Read(vtbl, &qi_fn, 4) == STATUS_SUCCESS && qi_fn != 0) {
                 // Check if caller requests StartMenu's {FCB7B76C-94E6-44E1-93D0-B9C8F3FD2CFF}
-                // on a leaf CTile (which doesn't implement it; entrypointprovider.cpp+0x51632
-                // dereferences *ppv without checking GetAt's HRESULT).
+                // on a leaf CTile (which doesn't implement it; entrypointprovider.cpp dereferences
+                // *ppv without checking GetAt's HRESULT). Call item->QueryInterface first via
+                // kObjCollQiFallbackVa and only synthesize StartItemContainer if QI fails (< 0).
                 uint8_t riid[16]{};
                 static constexpr uint8_t kIidStartItemContainer[16] = {
                     0x6C, 0xB7, 0xB7, 0xFC, 0xE6, 0x94, 0xE1, 0x44,
@@ -2556,17 +2495,14 @@ void CoreUiHle::HandleICoreUiSlot(const char* tag, uint32_t slot, ThunkCallConte
                 };
                 if (a2 != 0 && tc.Arena().Read(a2, riid, 16) == STATUS_SUCCESS &&
                     std::memcmp(riid, kIidStartItemContainer, 16) == 0 &&
-                    kernel_->SymbolizeAddress(qi_fn & ~1u) != "StartMenu.dll+0x76058") {
-                    const GuestAddr fake = MakeFakeComObject("StartItemContainer", 24);
-                    tc.Arena().WriteValue(fake + 4u, this_va); // store parent IObjectCollection
-                    if (a3 != 0) tc.Arena().WriteValue(a3, fake);
-                    std::ostringstream oss;
-                    oss << "[HLE-COM]   -> IObjectCollection::GetAt(IID_FCB7B76C) item=0x"
-                        << std::hex << item << " qi=" << kernel_->SymbolizeAddress(qi_fn & ~1u)
-                        << " -> fake StartItemContainer=0x" << fake << " (S_OK)";
-                    Logger::Instance().Log(LogTag::THUNK, oss.str());
-                    std::fprintf(stderr, "  %s\n", oss.str().c_str());
-                    tc.SetReturnU32(S_OK);
+                    !(item >= kFakeComPoolBase && item < kFakeComPoolBase + kFakeComPoolSize)) {
+                    tc.Cpu().r[0] = item;
+                    tc.Cpu().r[1] = a2;
+                    tc.Cpu().r[2] = a3;
+                    tc.Cpu().r[3] = qi_fn | 1u;
+                    tc.Cpu().r[12] = this_va;
+                    tc.Cpu().SetThumb(true);
+                    tc.Cpu().r[15] = kObjCollQiFallbackVa;
                     return;
                 }
                 tc.Cpu().r[0] = item;
@@ -2721,6 +2657,38 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
             0xBF00u,          // nop
         };
         arena.WriteDirect(kTailCallTrampVa, tailcall_hw, sizeof(tailcall_hw));
+
+        // kObjCollQiFallbackVa: r0=item, r1=riid, r2=ppv, r3=qi_fn|1, r12=collection_va.
+        // Calls item->QueryInterface(item, riid, ppv); if FAILED(hr) (r0 < 0), calls
+        // HLE fallback thunk to synthesize StartItemContainer(collection_va) into *ppv.
+        const uint32_t qi_fallback_id = thunks.RegisterThunkAndGetId(
+            "hle_com.dll", "ObjColl_StartItemContainerFallback",
+            [this](ThunkCallContext& tc) {
+                const GuestAddr coll_va = tc.ReadArgU32(0);
+                const GuestAddr ppv = tc.ReadArgU32(1);
+                const GuestAddr fake = MakeFakeComObject("StartItemContainer", 24);
+                tc.Arena().WriteValue(fake + 4u, coll_va);
+                if (ppv != 0) tc.Arena().WriteValue(ppv, fake);
+                std::ostringstream oss;
+                oss << "[HLE-COM]   -> IObjectCollection::GetAt(IID_FCB7B76C) QI failed -> fake StartItemContainer=0x"
+                    << std::hex << fake << " (S_OK)";
+                Logger::Instance().Log(LogTag::THUNK, oss.str());
+                std::fprintf(stderr, "  %s\n", oss.str().c_str());
+                tc.SetReturnU32(S_OK);
+            });
+        uint16_t qifb_hw[12]{};
+        qifb_hw[0] = 0xB570u; // push {r4, r5, r6, lr}
+        qifb_hw[1] = 0x4664u; // mov  r4, r12  (collection_va)
+        qifb_hw[2] = 0x4615u; // mov  r5, r2   (ppv)
+        qifb_hw[3] = 0x4798u; // blx  r3       (item->QueryInterface)
+        qifb_hw[4] = 0x2800u; // cmp  r0, #0
+        qifb_hw[5] = 0xDA04u; // bge  +8       (-> qifb_hw[11], SUCCEEDED)
+        qifb_hw[6] = 0x4620u; // mov  r0, r4
+        qifb_hw[7] = 0x4629u; // mov  r1, r5
+        thumb2::EncodeMovw(12, static_cast<uint16_t>(qi_fallback_id & 0xFFFFu), qifb_hw[8], qifb_hw[9]);
+        qifb_hw[10] = thumb2::EncodeSvc(kSvcHleThunk);
+        qifb_hw[11] = 0xBD70u; // pop  {r4, r5, r6, pc}
+        arena.WriteDirect(kObjCollQiFallbackVa, qifb_hw, sizeof(qifb_hw));
     }
 
     if (auto* cpu = kernel.Cpu()) {
@@ -3051,32 +3019,67 @@ bool CoreUiHle::Install(Nt32Kernel& kernel, GuestArena& arena, ThunkRegistry& th
         hle.RegisterExportHook("shellchromeapi.dll", kz_fn, [this, kz_fn](ThunkCallContext& tc) {
             const GuestAddr lr = tc.Cpu().Lr();
             const std::string lr_sym = kernel_->SymbolizeAddress(lr);
-            // Phase 5C.36: Guard StartPage.uix (1380, 61) (StartPanoBackgroundPane rule at
-            // StartMenu.dll+0x141f90+0x5753) against null PanoramaBackgroundModel.PageAnimationContext
-            // when Panorama.uix (2324, 105) -> (363, 16) constructs StartPanoBackgroundPane during
-            // <Panorama> construction before StartPage.uix <Rules> (Rule #17) run.
-            if (lr_sym == "StartMenu.dll+0x50986") {
-                const GuestAddr sm_base = (lr & ~1u) - 0x50986u;
-                const GuestAddr uib_va = sm_base + 0x141f90u;
-                const GuestAddr site_va = uib_va + 0x5753u;
-                uint32_t uib_magic = 0;
-                uint8_t sig[16] = {};
-                static constexpr uint8_t kExpected[16] = {
-                    0x08, 0x10, 0x00, 0x14, 0x0a, 0x01, 0x08, 0x02,
-                    0x00, 0x14, 0xc0, 0x04, 0x10, 0xd2, 0x04, 0x29
-                };
-                const bool ok_magic = tc.Arena().ReadValue(uib_va, uib_magic) && uib_magic == 0x1a424955u;
-                const bool ok_sig = ok_magic &&
-                                    tc.Arena().Read(site_va, sig, sizeof(sig)) == STATUS_SUCCESS &&
-                                    std::memcmp(sig, kExpected, sizeof(sig)) == 0;
-                if (ok_sig) {
-                    const uint8_t ret_op = 0x29u;
-                    tc.Arena().WriteDirect(site_va, &ret_op, 1u);
-                    std::ostringstream guard_oss;
-                    guard_oss << "[HLE]   -> Guarded StartPage.uix (1380,61) at 0x"
-                              << std::hex << site_va << " (0x08 -> 0x29 Return)";
-                    Logger::Instance().Log(LogTag::THUNK, guard_oss.str());
-                    std::fprintf(stderr, "  %s\n", guard_oss.str().c_str());
+            // Phase 5C.36 / 5C.68: Version-independent scan of StartMenu.dll's mapped image
+            // to guard StartPage.uix (1380, 61) (StartPanoBackgroundPane rule) against null
+            // PanoramaBackgroundModel.PageAnimationContext during <Panorama> construction
+            // before StartPage.uix <Rules> (Rule #17) run.
+            const bool from_startmenu =
+                lr_sym.rfind("StartMenu.dll+", 0) == 0 || lr_sym.rfind("startmenu.dll+", 0) == 0;
+            if (from_startmenu && !startpage_uib_guarded_) {
+                startpage_uib_guarded_ = true;
+                GuestAddr sm_base = 0;
+                uint32_t sm_size = 0;
+                for (const auto& img : kernel_->MappedImages()) {
+                    std::string lc = img.name;
+                    for (char& ch : lc) {
+                        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                    }
+                    if (lc.find("startmenu.dll") != std::string::npos) {
+                        sm_base = img.base;
+                        sm_size = img.size;
+                        break;
+                    }
+                }
+                if (sm_base != 0 && sm_size > 64u && sm_size <= 16u * 1024u * 1024u) {
+                    std::vector<uint8_t> img_bytes(sm_size);
+                    if (tc.Arena().Read(sm_base, img_bytes.data(), sm_size) == STATUS_SUCCESS) {
+                        static constexpr uint8_t kExpected[16] = {
+                            0x08, 0x10, 0x00, 0x14, 0x0a, 0x01, 0x08, 0x02,
+                            0x00, 0x14, 0xc0, 0x04, 0x10, 0xd2, 0x04, 0x29
+                        };
+                        static constexpr uint8_t kUibMagic[4] = {0x55, 0x49, 0x42, 0x1A}; // "UIB\x1a"
+                        bool patched = false;
+                        for (size_t i = 0; i + sizeof(kExpected) <= img_bytes.size(); ++i) {
+                            if (img_bytes[i] == kExpected[0] &&
+                                std::memcmp(img_bytes.data() + i, kExpected, sizeof(kExpected)) == 0) {
+                                // Verify a UIB\x1A header precedes this bytecode within 64 KB.
+                                const size_t back_start = (i > 65536u) ? (i - 65536u) : 0u;
+                                bool in_uib = false;
+                                for (size_t j = i; j >= back_start + 4u; --j) {
+                                    if (std::memcmp(img_bytes.data() + j - 4u, kUibMagic, 4u) == 0) {
+                                        in_uib = true;
+                                        break;
+                                    }
+                                }
+                                if (in_uib) {
+                                    const GuestAddr site_va = sm_base + static_cast<uint32_t>(i);
+                                    const uint8_t ret_op = 0x29u;
+                                    tc.Arena().WriteDirect(site_va, &ret_op, 1u);
+                                    std::ostringstream guard_oss;
+                                    guard_oss << "[HLE]   -> Guarded StartPage.uix (1380,61) at StartMenu.dll+0x"
+                                              << std::hex << i << " (0x" << site_va << ", 0x08 -> 0x29 Return)";
+                                    Logger::Instance().Log(LogTag::THUNK, guard_oss.str());
+                                    std::fprintf(stderr, "  %s\n", guard_oss.str().c_str());
+                                    patched = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!patched) {
+                            Logger::Instance().Log(LogTag::THUNK,
+                                "[HLE]   -> StartPage.uix (1380,61) signature not found in StartMenu.dll");
+                        }
+                    }
                 }
             }
             std::ostringstream oss;

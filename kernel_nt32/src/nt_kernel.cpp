@@ -199,6 +199,11 @@ std::string Nt32Kernel::LastUnimplLine() const {
     return last_unimpl_line_;
 }
 
+std::string Nt32Kernel::LastHardErrorSummary() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return last_hard_error_summary_;
+}
+
 SyscallDiagnosticSummary Nt32Kernel::GetDiagnostics() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
     SyscallDiagnosticSummary s;
@@ -4405,6 +4410,7 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
             << ", params=0x" << std::hex << params_ptr
             << ", lr=" << SymbolizeAddress(ctx.Lr()) << ") — halting";
         Logger::Instance().Log(LogTag::SYSCALL, oss.str());
+        std::string hard_err_summary = oss.str();
         // If called from RaiseFailFastException, r5 holds EXCEPTION_RECORD*.
         const GuestAddr exrec = ctx.r[5];
         uint32_t ex_code = 0, ex_flags = 0, ex_addr = 0, ex_nparams = 0;
@@ -4425,6 +4431,11 @@ void Nt32Kernel::RegisterBuiltinSyscalls() {
                 }
             }
             Logger::Instance().Log(LogTag::SYSCALL, eoss.str());
+            hard_err_summary = eoss.str();
+        }
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            last_hard_error_summary_ = std::move(hard_err_summary);
         }
         // Log symbolized code pointers from the calling stack to aid diagnosing unhandled exceptions.
         const GuestAddr sp = ctx.Sp();

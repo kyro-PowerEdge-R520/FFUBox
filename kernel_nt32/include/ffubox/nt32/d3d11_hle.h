@@ -104,12 +104,15 @@ public:
         uint32_t rasterizer_states_created = 0;
         uint32_t sampler_states_created = 0;
         uint32_t queries_created = 0;
+        uint32_t finite_vb_draws = 0;
+        uint32_t nonfinite_vb_draws = 0;
         std::vector<ShaderRecord> unique_shaders;
         std::vector<TextureRecord> textures;
         std::vector<FrameSummary> frames;
     };
 
     Stats GetStats() const;
+    uint32_t DrawIndexedCount() const { return draw_indexed_calls_.load(std::memory_order_acquire); }
 
 private:
     struct BufferResource {
@@ -300,6 +303,8 @@ private:
     std::atomic<uint32_t> draw_calls_{0};
     std::atomic<uint32_t> draw_indexed_calls_{0};
     std::atomic<uint32_t> clear_rtv_calls_{0};
+    std::atomic<uint32_t> finite_vb_draws_{0};
+    std::atomic<uint32_t> nonfinite_vb_draws_{0};
 
     mutable std::mutex mutex_;
     PresentCallback present_cb_;

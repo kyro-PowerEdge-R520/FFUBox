@@ -1134,12 +1134,14 @@ private fun W10mShellDialog(
     enableFastmem: Boolean,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     var frameCount by remember { mutableIntStateOf(0) }
     var currentFps by remember { mutableIntStateOf(0) }
     var statusText by remember { mutableStateOf("Booting Windows 10 Mobile...") }
     var shellError by remember { mutableStateOf<String?>(null) }
     var showLogs by remember { mutableStateOf(false) }
     var liveLogs by remember { mutableStateOf("") }
+    var copiedNotice by remember { mutableStateOf(false) }
     var activeSurface by remember { mutableStateOf<Surface?>(null) }
 
     DisposableEffect(Unit) {
@@ -1175,11 +1177,12 @@ private fun W10mShellDialog(
         var prevFrames = 0
         var prevTimeMs = System.currentTimeMillis()
         while (true) {
-            val statsRaw = runCatching { NativeBridge.nativeGetShellStats() }.getOrDefault("0|0|WAIT|0|0")
+            val statsRaw = runCatching { NativeBridge.nativeGetShellStats() }.getOrDefault("0|0|WAIT|0|0|0")
             val parts = statsRaw.split('|')
             val fc = parts.getOrNull(0)?.toIntOrNull() ?: 0
             val nz = parts.getOrNull(1)?.toLongOrNull() ?: 0L
             val blit = parts.getOrNull(2) ?: "WAIT"
+            val draws = parts.getOrNull(5)?.toIntOrNull() ?: 0
             val nowMs = System.currentTimeMillis()
             val dtMs = (nowMs - prevTimeMs).coerceAtLeast(1L)
             if (dtMs >= 1000L) {
@@ -1190,7 +1193,7 @@ private fun W10mShellDialog(
             frameCount = fc
             if (fc > 0 && shellError == null) {
                 val nzStr = if (nz >= 1000L) "${nz / 1000L}k" else "$nz"
-                statusText = "LIVE • $fc f ($currentFps fps) • nz=$nzStr • blit=$blit"
+                statusText = "LIVE • $fc f ($currentFps fps) • draw=$draws • nz=$nzStr • blit=$blit"
             }
             if (showLogs) {
                 liveLogs = withContext(Dispatchers.IO) {
@@ -1278,10 +1281,27 @@ private fun W10mShellDialog(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 MetroActionChip(
-                    label = if (showLogs) "hide log" else "log",
+                    label = if (copiedNotice) "copied" else "copy",
+                    onClick = {
+                        val fullTail = runCatching { NativeBridge.nativeGetLogTail(400) }.getOrDefault(liveLogs)
+                        val payload = buildString {
+                            appendLine(statusText)
+                            if (shellError != null) {
+                                appendLine("ERROR: $shellError")
+                            }
+                            append(fullTail)
+                        }
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("FFUBox Shell Log", payload))
+                        copiedNotice = true
+                    }
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                MetroActionChip(
+                    label = if (showLogs) "hide" else "log",
                     onClick = { showLogs = !showLogs }
                 )
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(6.dp))
                 MetroActionChip(
                     label = "stop",
                     onClick = {

@@ -44,6 +44,7 @@ std::mutex g_shell_ctl_mutex;
 std::atomic<bool> g_shell_stop_requested{false};
 std::atomic<bool> g_shell_running{false};
 std::atomic<uint32_t> g_shell_frame_count{0};
+std::atomic<uint32_t> g_shell_draw_indexed_count{0};
 std::atomic<uint64_t> g_shell_last_nonzero_px{0};
 std::atomic<int32_t> g_shell_last_blit_rc{-999};
 std::atomic<uint32_t> g_shell_last_buf_w{0};
@@ -889,9 +890,10 @@ Java_org_ffubox_app_NativeBridge_nativeGetShellStats(JNIEnv* env, jobject /*thiz
     const int32_t rc = g_shell_last_blit_rc.load(std::memory_order_acquire);
     const uint32_t bw = g_shell_last_buf_w.load(std::memory_order_acquire);
     const uint32_t bh = g_shell_last_buf_h.load(std::memory_order_acquire);
+    const uint32_t draws = g_shell_draw_indexed_count.load(std::memory_order_acquire);
     std::ostringstream oss;
     oss << frames << "|" << nz << "|" << (rc == 0 ? "OK" : ("ERR(" + std::to_string(rc) + ")"))
-        << "|" << bw << "|" << bh;
+        << "|" << bw << "|" << bh << "|" << draws;
     return env->NewStringUTF(oss.str().c_str());
 }
 
@@ -900,10 +902,18 @@ Java_org_ffubox_app_NativeBridge_nativeStartW10mShell(JNIEnv* env,
                                                       jobject /*thiz*/,
                                                       jstring profile_dir_j,
                                                       jboolean enable_fastmem_j) {
-    // Reset frame counter immediately before acquiring g_exec_mutex so UI never sees stale counts
-    g_shell_frame_count.store(0, std::memory_order_release);
+    // Reset frame/HUD counters immediately before acquiring g_exec_mutex so UI never sees stale counts
+    auto reset_hud_stats = []() {
+        g_shell_frame_count.store(0, std::memory_order_release);
+        g_shell_draw_indexed_count.store(0, std::memory_order_release);
+        g_shell_last_nonzero_px.store(0, std::memory_order_release);
+        g_shell_last_blit_rc.store(-999, std::memory_order_release);
+        g_shell_last_buf_w.store(0, std::memory_order_release);
+        g_shell_last_buf_h.store(0, std::memory_order_release);
+    };
+    reset_hud_stats();
     std::lock_guard<std::mutex> lock(g_exec_mutex);
-    g_shell_frame_count.store(0, std::memory_order_release);
+    reset_hud_stats();
 
     const std::string profile_dir = JStringToStdString(env, profile_dir_j);
     const bool enable_fastmem = (enable_fastmem_j == JNI_TRUE);
@@ -963,6 +973,7 @@ Java_org_ffubox_app_NativeBridge_nativeStartW10mShell(JNIEnv* env,
                                int max_secs) -> std::pair<bool, std::string> {
         const std::string overlay_dir = profile_dir + "/overlay_" + label;
         std::error_code ec;
+        std::filesystem::remove_all(overlay_dir, ec);
         std::filesystem::create_directories(overlay_dir, ec);
 
         ffubox::GuestArena arena;
@@ -1000,8 +1011,10 @@ Java_org_ffubox_app_NativeBridge_nativeStartW10mShell(JNIEnv* env,
                 return {false, "D3D11Hle::Install failed."};
             }
             d3d11_hle.SetPresentCallback(
-                [](const uint8_t* bgra, uint32_t w, uint32_t h, uint32_t pcnt) {
+                [&d3d11_hle](const uint8_t* bgra, uint32_t w, uint32_t h, uint32_t pcnt) {
                     g_shell_frame_count.store(pcnt, std::memory_order_release);
+                    g_shell_draw_indexed_count.store(
+                        d3d11_hle.DrawIndexedCount(), std::memory_order_release);
                     if (bgra && w > 0 && h > 0) {
                         uint64_t nz = 0;
                         const uint32_t* p32 = reinterpret_cast<const uint32_t*>(bgra);
@@ -1104,6 +1117,29 @@ Java_org_ffubox_app_NativeBridge_nativeStartW10mShell(JNIEnv* env,
         std::string last_err;
         if (kernel.Cpu() && !kernel.Cpu()->LastError().empty()) {
             last_err = kernel.Cpu()->LastError();
+        }
+        const std::string hard_err = kernel.LastHardErrorSummary();
+        if (use_coreui_hle) {
+            const auto d3d = d3d11_hle.GetStats();
+            g_shell_draw_indexed_count.store(d3d.draw_indexed_calls, std::memory_order_release);
+            if (!hard_err.empty()) {
+                ffubox::Logger::Instance().Log(
+                    ffubox::LogTag::LOADER, "[SUMMARY] HardError: " + hard_err);
+                if (last_err.empty()) {
+                    last_err = hard_err;
+                }
+            }
+            const bool finite_vb = (d3d.finite_vb_draws > 0 && d3d.nonfinite_vb_draws == 0);
+            std::ostringstream doss;
+            doss << "[SUMMARY] D3D11Hle: Present=" << d3d.present_count
+                 << " DrawIndexed=" << d3d.draw_indexed_calls
+                 << " RTVs/SRVs=" << d3d.rtvs_created << "/" << d3d.srvs_created
+                 << " VS/PS=" << d3d.vs_created << "/" << d3d.ps_created
+                 << " finite_vb=" << (finite_vb ? "yes" : "no")
+                 << " (" << d3d.finite_vb_draws << "/"
+                 << (d3d.finite_vb_draws + d3d.nonfinite_vb_draws) << ")"
+                 << " exit=0x" << std::hex << kernel.ExitCode();
+            ffubox::Logger::Instance().Log(ffubox::LogTag::LOADER, doss.str());
         }
         return {ok, last_err};
     };

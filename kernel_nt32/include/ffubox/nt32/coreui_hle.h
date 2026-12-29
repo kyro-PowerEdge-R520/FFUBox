@@ -179,6 +179,8 @@ private:
     GuestAddr client_window_cb_obj_{0};
     GuestAddr client_window_cb_fn4_{0};
     bool client_window_visible_redelivered_{false};
+    bool startpage_uib_guarded_{false};
+    uint32_t last_r1_14_4c_{0};
 };
 
 } // namespace ffubox::nt32

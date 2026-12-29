@@ -210,6 +210,7 @@ public:
     bool DidTerminate() const { return terminated_.load(std::memory_order_acquire); }
     bool HitUnimpl() const { return hit_unimpl_.load(std::memory_order_acquire); }
     std::string LastUnimplLine() const;
+    std::string LastHardErrorSummary() const;
     uint32_t ExitCode() const { return exit_code_.load(std::memory_order_acquire); }
     GuestAddr TebAddress() const { return kTebBase; }
     GuestAddr PebAddress() const { return kPebBase; }
@@ -364,6 +365,7 @@ private:
     bool trace_syscalls_ = false;
     bool stop_on_unimpl_ = false;
     std::string last_unimpl_line_;
+    std::string last_hard_error_summary_;
     std::atomic<uint32_t> exit_code_{0};
 };
 

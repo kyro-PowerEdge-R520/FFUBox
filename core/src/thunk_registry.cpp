@@ -216,10 +216,12 @@ GuestAddr ThunkRegistry::GetOrCreateStub(const std::string& dll_name, const std:
         if (!EmitStub(entry)) {
             return 0;
         }
+#ifndef __ANDROID__
         std::ostringstream oss;
         oss << "Bound native HLE thunk " << entry.dll << "!" << entry.symbol
             << " -> stub=0x" << std::hex << entry.stub_addr << " id=" << std::dec << entry.id;
         Logger::Instance().Log(LogTag::THUNK, oss.str());
+#endif
     }
     return entry.stub_addr | 1u; // Thumb interworking bit set
 }

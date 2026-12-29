@@ -306,6 +306,8 @@ D3D11Hle::Stats D3D11Hle::GetStats() const {
     s.draw_calls = draw_calls_.load(std::memory_order_acquire);
     s.draw_indexed_calls = draw_indexed_calls_.load(std::memory_order_acquire);
     s.clear_rtv_calls = clear_rtv_calls_.load(std::memory_order_acquire);
+    s.finite_vb_draws = finite_vb_draws_.load(std::memory_order_acquire);
+    s.nonfinite_vb_draws = nonfinite_vb_draws_.load(std::memory_order_acquire);
 
     std::lock_guard<std::mutex> lock(mutex_);
     s.buffers_created = static_cast<uint32_t>(buffers_.size());
@@ -639,6 +641,12 @@ void D3D11Hle::RasterizeDrawLocked(bool indexed, uint32_t count, uint32_t start,
                 }
             }
         }
+    }
+
+    if (nan_pos_fallback) {
+        nonfinite_vb_draws_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        finite_vb_draws_.fetch_add(1, std::memory_order_relaxed);
     }
 
     if (pixels_written > 0) {
