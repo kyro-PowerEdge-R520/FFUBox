@@ -23,17 +23,15 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -42,6 +40,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -52,6 +51,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -62,7 +62,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 import org.ffubox.app.FfuInspectResult
 import org.ffubox.app.GuestRunResult
 import org.ffubox.app.HostInfo
@@ -70,8 +69,25 @@ import org.ffubox.app.InstalledPackage
 import org.ffubox.app.NativeBridge
 import org.ffubox.app.PackageInstaller
 import org.ffubox.app.StoreRepository
+import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
+
+private enum class AppScreen {
+    Setup,
+    Home,
+    Settings,
+    Store
+}
+
+private data class ProfileCheckState(
+    val ready: Boolean = false,
+    val hasNtdll: Boolean = false,
+    val hasApiSet: Boolean = false,
+    val hasStartHost: Boolean = false,
+    val hasFltMc: Boolean = false,
+    val hasBootPrep: Boolean = false,
+    val startHostPath: String = ""
+)
 
 private val DEFAULT_REPOS = listOf(
     StoreRepository(
@@ -86,26 +102,66 @@ private val DEFAULT_REPOS = listOf(
     )
 )
 
-private fun findBestProfileDir(context: Context): File {
+private fun checkProfileNative(dir: File): ProfileCheckState {
+    if (!dir.exists()) return ProfileCheckState()
+    return runCatching {
+        val raw = NativeBridge.nativeCheckProfile(dir.absolutePath)
+        val jo = JSONObject(raw)
+        ProfileCheckState(
+            ready = jo.optBoolean("ready", false),
+            hasNtdll = jo.optBoolean("hasNtdll", false),
+            hasApiSet = jo.optBoolean("hasApiSet", false),
+            hasStartHost = jo.optBoolean("hasStartHost", false),
+            hasFltMc = jo.optBoolean("hasFltMc", false),
+            hasBootPrep = jo.optBoolean("hasBootPrep", false),
+            startHostPath = jo.optString("startHostPath", "")
+        )
+    }.getOrDefault(ProfileCheckState())
+}
+
+private fun findBestProfileDir(context: Context): Pair<File, ProfileCheckState> {
     val defaultDir = File(context.filesDir, "profiles/rm1085_10586")
     val roots = listOfNotNull(
         File(context.filesDir, "profiles"),
         context.getExternalFilesDir(null)?.let { File(it, "profiles") }
     )
-    var firstValid: File? = null
+    var firstPartial: Pair<File, ProfileCheckState>? = null
     for (root in roots) {
-        val children = root.listFiles()?.filter { it.isDirectory }?.sortedByDescending { it.lastModified() } ?: continue
+        val children = root.listFiles()
+            ?.filter { it.isDirectory }
+            ?.sortedByDescending { it.lastModified() }
+            ?: continue
         for (dir in children) {
-            val hasNtdll = File(dir, "rootfs/Windows/System32/ntdll.dll").exists()
-            if (!hasNtdll) continue
-            if (firstValid == null) firstValid = dir
-            val startDir = File(dir, "rootfs/Programs/Start")
-            if (File(startDir, "starthost.exe").exists() || File(startDir, "StartHost.exe").exists()) {
-                return dir
+            val check = checkProfileNative(dir)
+            if (check.ready) {
+                return dir to check
+            }
+            if (check.hasNtdll && firstPartial == null) {
+                firstPartial = dir to check
             }
         }
     }
-    return firstValid ?: defaultDir
+    return firstPartial ?: (defaultDir to ProfileCheckState())
+}
+
+private fun formatProfileTitle(dir: File): String {
+    val manifest = File(dir, "profile.json")
+    if (manifest.exists()) {
+        runCatching {
+            val jo = JSONObject(manifest.readText())
+            val id = jo.optString("id", "").ifBlank { jo.optString("profile_id", "") }
+            val osBuild = jo.optString("os_build", "")
+            val buildNum = Regex("""\b(10\d{3}|14\d{3}|15\d{3})\b""").find(osBuild)?.value
+                ?: osBuild.split('.').getOrNull(2)?.takeIf { it.all(Char::isDigit) }
+                ?: ""
+            if (id.isNotBlank()) {
+                return if (buildNum.isNotBlank()) "$id · Windows 10 Mobile $buildNum"
+                else "$id · Windows 10 Mobile"
+            }
+        }
+    }
+    val raw = dir.name.replace('_', ' ').uppercase()
+    return "$raw · Windows 10 Mobile"
 }
 
 private fun sanitizeProfileName(platformId: String, osVersion: String): String {
@@ -122,38 +178,48 @@ private fun sanitizeProfileName(platformId: String, osVersion: String): String {
 fun FFUBoxApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var profileDir by remember { mutableStateOf(findBestProfileDir(context)) }
     val logFile = remember { File(context.filesDir, "logs/ffubox.log") }
 
+    var initialized by remember { mutableStateOf(false) }
+    var currentScreen by remember { mutableStateOf(AppScreen.Setup) }
+    var profileDir by remember { mutableStateOf(File(context.filesDir, "profiles/rm1085_10586")) }
+    var profileCheck by remember { mutableStateOf(ProfileCheckState()) }
+    var profileDisplayName by remember { mutableStateOf("Windows 10 Mobile") }
+
     var hostInfo by remember { mutableStateOf(HostInfo()) }
-    var profilePresent by remember { mutableStateOf(false) }
-    var hasStartHost by remember { mutableStateOf(false) }
-    var hasFltMc by remember { mutableStateOf(false) }
-    var hasBootPrep by remember { mutableStateOf(false) }
     var enableFastmem by remember { mutableStateOf(true) }
     var showW10mShell by remember { mutableStateOf(false) }
     var isRunningGuest by remember { mutableStateOf(false) }
     var runningLabel by remember { mutableStateOf("") }
     var consoleResult by remember { mutableStateOf<GuestRunResult?>(null) }
-    var selectedFfuUri by remember { mutableStateOf<Uri?>(null) }
-    var ffuResult by remember { mutableStateOf<FfuInspectResult?>(null) }
-    var isInspectingFfu by remember { mutableStateOf(false) }
-    var isExtractingFfu by remember { mutableStateOf(false) }
-    var extractProgressText by remember { mutableStateOf<String?>(null) }
+
+    // Inline FFU setup state
+    var isSettingUpFfu by remember { mutableStateOf(false) }
+    var setupDeviceLabel by remember { mutableStateOf<String?>(null) }
+    var setupStatusText by remember { mutableStateOf<String?>(null) }
+    var setupErrorText by remember { mutableStateOf<String?>(null) }
+    var setupFilesDone by remember { mutableLongStateOf(0L) }
+    var setupBytesDone by remember { mutableLongStateOf(0L) }
+
     var installedPackages by remember { mutableStateOf<List<InstalledPackage>>(emptyList()) }
     var sideloadStatus by remember { mutableStateOf<String?>(null) }
     var logTail by remember { mutableStateOf("") }
 
-    fun refreshProfileState(dirOverride: File? = null) {
-        val active = dirOverride ?: findBestProfileDir(context)
+    fun refreshProfileState(dirOverride: File? = null, navigateIfReady: Boolean = false) {
+        val (active, check) = if (dirOverride != null) {
+            dirOverride to checkProfileNative(dirOverride)
+        } else {
+            findBestProfileDir(context)
+        }
         profileDir = active
-        val sys32 = File(active, "rootfs/Windows/System32")
-        val startDir = File(active, "rootfs/Programs/Start")
-        profilePresent = File(sys32, "ntdll.dll").exists()
-        hasStartHost = File(startDir, "starthost.exe").exists() || File(startDir, "StartHost.exe").exists()
-        hasFltMc = File(sys32, "fltMC.exe").exists()
-        hasBootPrep = File(sys32, "BootPrep.exe").exists()
+        profileCheck = check
+        profileDisplayName = formatProfileTitle(active)
         installedPackages = PackageInstaller.loadInstalled(active)
+        if (navigateIfReady && check.ready) {
+            currentScreen = AppScreen.Home
+        } else if (!check.ready && currentScreen == AppScreen.Home) {
+            currentScreen = AppScreen.Setup
+        }
     }
 
     fun refreshLogs() {
@@ -170,56 +236,94 @@ fun FFUBoxApp() {
             }.onFailure { err ->
                 hostInfo = HostInfo(tier = "JNI Load Error: ${err.message}")
             }
-            refreshProfileState()
+            val (active, check) = findBestProfileDir(context)
+            val display = formatProfileTitle(active)
+            val pkgs = PackageInstaller.loadInstalled(active)
+            withContext(Dispatchers.Main) {
+                profileDir = active
+                profileCheck = check
+                profileDisplayName = display
+                installedPackages = pkgs
+                currentScreen = if (check.ready) AppScreen.Home else AppScreen.Setup
+                initialized = true
+            }
         }
     }
 
     val ffuPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        selectedFfuUri = uri
-        isInspectingFfu = true
-        extractProgressText = null
+        if (uri == null || isSettingUpFfu) return@rememberLauncherForActivityResult
+        currentScreen = AppScreen.Setup
+        isSettingUpFfu = true
+        setupErrorText = null
+        setupDeviceLabel = null
+        setupStatusText = "Inspecting firmware image..."
+        setupFilesDone = 0L
+        setupBytesDone = 0L
+
         scope.launch(Dispatchers.IO) {
-            val result = try {
+            // Step 1: Inspect FFU header
+            val inspectRes = try {
                 context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
                     val json = NativeBridge.nativeInspectFfuFd(pfd.fd)
                     FfuInspectResult.fromJson(json)
-                } ?: FfuInspectResult(ok = false, error = "Unable to open ParcelFileDescriptor for selected FFU")
+                } ?: FfuInspectResult(ok = false, error = "Unable to open selected .ffu file")
             } catch (e: Exception) {
-                FfuInspectResult(ok = false, error = e.message ?: "Failed to read FFU")
+                FfuInspectResult(ok = false, error = e.message ?: "Failed to inspect .ffu")
             }
+
+            if (!inspectRes.ok) {
+                withContext(Dispatchers.Main) {
+                    isSettingUpFfu = false
+                    setupErrorText = inspectRes.error
+                    setupStatusText = null
+                    refreshLogs()
+                }
+                return@launch
+            }
+
+            val hasMainOs = inspectRes.partitions.any { it.name.equals("MainOS", ignoreCase = true) }
+            if (!hasMainOs) {
+                withContext(Dispatchers.Main) {
+                    isSettingUpFfu = false
+                    setupErrorText = "Selected FFU does not contain a MainOS partition."
+                    setupStatusText = null
+                    refreshLogs()
+                }
+                return@launch
+            }
+
+            val deviceLabel = buildString {
+                append(inspectRes.platformId.ifBlank { "Windows 10 Mobile" })
+                if (inspectRes.osVersion.isNotBlank()) {
+                    append(" · ")
+                    append(inspectRes.osVersion)
+                }
+            }
+            val targetName = sanitizeProfileName(inspectRes.platformId, inspectRes.osVersion)
+            val targetDir = File(context.filesDir, "profiles/$targetName")
+
             withContext(Dispatchers.Main) {
-                isInspectingFfu = false
-                ffuResult = result
-                refreshLogs()
+                setupDeviceLabel = deviceLabel
+                setupStatusText = "Extracting MainOS system files..."
             }
-        }
-    }
 
-    fun startFfuExtraction(info: FfuInspectResult) {
-        val uri = selectedFfuUri ?: return
-        if (isExtractingFfu) return
-        isExtractingFfu = true
-        extractProgressText = "Mounting MainOS NTFS..."
-        val targetName = sanitizeProfileName(info.platformId, info.osVersion)
-        val targetDir = File(context.filesDir, "profiles/$targetName")
-
-        scope.launch(Dispatchers.IO) {
+            // Step 2: Poll extraction progress while nativeExtractFfuProfileFd runs
             val poller = launch {
-                while (isExtractingFfu) {
+                while (isSettingUpFfu) {
                     val prog = runCatching { NativeBridge.nativeGetExtractProgress() }.getOrDefault("0|0")
                     val parts = prog.split('|')
                     val files = parts.getOrNull(0)?.toLongOrNull() ?: 0L
-                    if (files > 0) {
-                        withContext(Dispatchers.Main) {
-                            extractProgressText = "Extracting MainOS rootfs... ($files files)"
-                        }
+                    val bytes = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+                    withContext(Dispatchers.Main) {
+                        setupFilesDone = files
+                        setupBytesDone = bytes
                     }
-                    delay(300L)
+                    delay(250L)
                 }
             }
+
             val resJson = try {
                 context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
                     NativeBridge.nativeExtractFfuProfileFd(pfd.fd, targetDir.absolutePath)
@@ -227,23 +331,38 @@ fun FFUBoxApp() {
             } catch (e: Exception) {
                 """{"ok":false,"error":"${e.message?.replace("\"", "'") ?: "Extraction failed"}"}"""
             }
-            isExtractingFfu = false
+
+            isSettingUpFfu = false
             poller.cancel()
 
             val jo = runCatching { JSONObject(resJson) }.getOrNull()
             val ok = jo?.optBoolean("ok", false) ?: false
-            val msg = if (ok) {
-                val files = jo?.optLong("filesExtracted", 0L) ?: 0L
-                val mb = (jo?.optLong("bytesWritten", 0L) ?: 0L) / (1024L * 1024L)
-                "Extracted $files files (${mb}MB) → ${targetDir.name}"
-            } else {
-                "Extract failed: ${jo?.optString("error", resJson) ?: resJson}"
-            }
+            val filesExtracted = jo?.optLong("filesExtracted", 0L) ?: 0L
+            val bytesWritten = jo?.optLong("bytesWritten", 0L) ?: 0L
+
             withContext(Dispatchers.Main) {
-                extractProgressText = msg
+                setupFilesDone = filesExtracted
+                setupBytesDone = bytesWritten
                 if (ok) {
-                    refreshProfileState(targetDir)
-                    Toast.makeText(context, "Profile ${targetDir.name} ready to boot!", Toast.LENGTH_LONG).show()
+                    refreshProfileState(targetDir, navigateIfReady = true)
+                    if (profileCheck.ready) {
+                        setupStatusText = null
+                        setupErrorText = null
+                        Toast.makeText(context, "$deviceLabel is ready!", Toast.LENGTH_SHORT).show()
+                    } else {
+                        setupStatusText = null
+                        setupErrorText = buildString {
+                            append("Extracted $filesExtracted files, but required shell binaries are missing: ")
+                            val missing = mutableListOf<String>()
+                            if (!profileCheck.hasNtdll) missing += "ntdll.dll"
+                            if (!profileCheck.hasApiSet) missing += "ApiSetSchema.dll"
+                            if (!profileCheck.hasStartHost) missing += "StartHost.exe"
+                            append(missing.joinToString(", "))
+                        }
+                    }
+                } else {
+                    setupStatusText = null
+                    setupErrorText = jo?.optString("error", resJson) ?: resJson
                 }
                 refreshLogs()
             }
@@ -294,84 +413,75 @@ fun FFUBoxApp() {
         }
     }
 
-    val pivots = listOf("start", "store", "settings")
-    val pagerState = rememberPagerState(pageCount = { pivots.size })
-
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(MetroColors.Background)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding()
-            .padding(top = 12.dp)
+            .safeDrawingPadding()
     ) {
-        // Windows Phone Pivot Header
-        Column(modifier = Modifier.padding(horizontal = 20.dp)) {
-            Text(text = "FFUBOX", style = MetroTypography.AppKicker)
-            Spacer(modifier = Modifier.height(2.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(22.dp)
-            ) {
-                pivots.forEachIndexed { index, title ->
-                    val active = pagerState.currentPage == index
-                    Text(
-                        text = title,
-                        style = if (active) MetroTypography.PivotActive else MetroTypography.PivotInactive,
-                        modifier = Modifier.clickable {
-                            scope.launch { pagerState.animateScrollToPage(index) }
-                        }
-                    )
-                }
+        if (!initialized) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = MetroColors.Accent, strokeWidth = 2.dp)
             }
-        }
+        } else {
+            when (currentScreen) {
+                AppScreen.Setup -> SetupScreen(
+                    isSettingUp = isSettingUpFfu,
+                    deviceLabel = setupDeviceLabel,
+                    statusText = setupStatusText,
+                    errorText = setupErrorText,
+                    filesDone = setupFilesDone,
+                    bytesDone = setupBytesDone,
+                    canCancelToHome = profileCheck.ready && !isSettingUpFfu,
+                    onSelectFfu = { ffuPicker.launch(arrayOf("*/*")) },
+                    onBackToHome = { currentScreen = AppScreen.Home }
+                )
 
-        Spacer(modifier = Modifier.height(14.dp))
+                AppScreen.Home -> HomeScreen(
+                    profileDisplayName = profileDisplayName,
+                    profileDir = profileDir,
+                    onStart = { showW10mShell = true },
+                    onOpenSettings = {
+                        refreshLogs()
+                        currentScreen = AppScreen.Settings
+                    },
+                    onOpenStore = { currentScreen = AppScreen.Store },
+                    onChangeFfu = {
+                        setupErrorText = null
+                        setupStatusText = null
+                        currentScreen = AppScreen.Setup
+                    }
+                )
 
-        HorizontalPager(
-            state = pagerState,
-            modifier = Modifier
-                .fillMaxSize()
-                .weight(1f)
-        ) { page ->
-            when (page) {
-                0 -> StartPivot(
+                AppScreen.Settings -> SettingsScreen(
                     hostInfo = hostInfo,
                     profileDir = profileDir,
-                    profilePresent = profilePresent,
-                    hasStartHost = hasStartHost,
-                    hasFltMc = hasFltMc,
-                    hasBootPrep = hasBootPrep,
+                    profileDisplayName = profileDisplayName,
+                    profileCheck = profileCheck,
                     enableFastmem = enableFastmem,
                     isRunningGuest = isRunningGuest,
                     runningLabel = runningLabel,
-                    isInspectingFfu = isInspectingFfu,
-                    onBootW10mShell = { showW10mShell = true },
+                    logTail = logTail,
+                    onBack = { currentScreen = if (profileCheck.ready) AppScreen.Home else AppScreen.Setup },
+                    onToggleFastmem = { enableFastmem = it },
                     onRunFltMc = { launchGuestExe("fltMC.exe", "/?", subsystem = 3) },
                     onRunBootPrep = { launchGuestExe("BootPrep.exe", "", subsystem = 2) },
-                    onPickFfu = { ffuPicker.launch(arrayOf("*/*")) },
-                    onRescanProfile = {
-                        refreshProfileState()
-                        Toast.makeText(
-                            context,
-                            if (profilePresent) "Profile ${profileDir.name} detected" else "No profile found in profiles/ (import .ffu or drop in external files)",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                )
-                1 -> StorePivot(
-                    installedPackages = installedPackages,
-                    sideloadStatus = sideloadStatus,
-                    repositories = DEFAULT_REPOS,
-                    onSideload = { packagePicker.launch(arrayOf("*/*")) }
-                )
-                2 -> SettingsPivot(
-                    enableFastmem = enableFastmem,
-                    onToggleFastmem = { enableFastmem = it },
-                    logTail = logTail,
+                    onImportFfu = {
+                        setupErrorText = null
+                        setupStatusText = null
+                        currentScreen = AppScreen.Setup
+                    },
+                    onDeleteProfile = {
+                        scope.launch(Dispatchers.IO) {
+                            profileDir.deleteRecursively()
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(context, "Profile deleted", Toast.LENGTH_SHORT).show()
+                                refreshProfileState()
+                                currentScreen = if (profileCheck.ready) AppScreen.Home else AppScreen.Setup
+                            }
+                        }
+                    },
+                    onOpenStore = { currentScreen = AppScreen.Store },
                     onRefreshLogs = { refreshLogs() },
                     onClearLogs = {
                         runCatching { NativeBridge.nativeClearLogs() }
@@ -382,6 +492,14 @@ fun FFUBoxApp() {
                         cm.setPrimaryClip(ClipData.newPlainText("FFUBox Logs", logTail))
                         Toast.makeText(context, "Diagnostic log copied", Toast.LENGTH_SHORT).show()
                     }
+                )
+
+                AppScreen.Store -> StoreScreen(
+                    installedPackages = installedPackages,
+                    sideloadStatus = sideloadStatus,
+                    repositories = DEFAULT_REPOS,
+                    onBack = { currentScreen = if (profileCheck.ready) AppScreen.Home else AppScreen.Setup },
+                    onSideload = { packagePicker.launch(arrayOf("*/*")) }
                 )
             }
         }
@@ -406,22 +524,6 @@ fun FFUBoxApp() {
         )
     }
 
-    // FFU Inspector Dialog
-    ffuResult?.let { info ->
-        FfuInspectDialog(
-            info = info,
-            isExtracting = isExtractingFfu,
-            extractProgressText = extractProgressText,
-            onExtractProfile = { startFfuExtraction(info) },
-            onDismiss = {
-                if (!isExtractingFfu) {
-                    ffuResult = null
-                    extractProgressText = null
-                }
-            }
-        )
-    }
-
     // Live W10M Shell (StartHost.exe) SurfaceView Dialog
     if (showW10mShell) {
         W10mShellDialog(
@@ -436,136 +538,317 @@ fun FFUBoxApp() {
 }
 
 @Composable
-private fun StartPivot(
+private fun SetupScreen(
+    isSettingUp: Boolean,
+    deviceLabel: String?,
+    statusText: String?,
+    errorText: String?,
+    filesDone: Long,
+    bytesDone: Long,
+    canCancelToHome: Boolean,
+    onSelectFfu: () -> Unit,
+    onBackToHome: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 28.dp, vertical = 24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = "FFUBox",
+            color = MetroColors.TextPrimary,
+            fontSize = 42.sp,
+            fontWeight = FontWeight.Light,
+            letterSpacing = (-1).sp
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        Text(
+            text = "Select a Windows 10 Mobile .ffu firmware image to set up your virtual phone",
+            style = MetroTypography.TileValue.copy(color = MetroColors.TextSecondary),
+            textAlign = TextAlign.Center
+        )
+
+        Spacer(modifier = Modifier.height(36.dp))
+
+        if (isSettingUp) {
+            MetroTile(
+                modifier = Modifier.fillMaxWidth(),
+                background = MetroColors.Surface,
+                borderColor = MetroColors.Accent
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (!deviceLabel.isNullOrBlank()) {
+                        Text(deviceLabel, style = MetroTypography.TileTitle)
+                    }
+                    Text(
+                        text = statusText ?: "Setting up...",
+                        style = MetroTypography.TileValue.copy(color = MetroColors.TextSecondary)
+                    )
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp),
+                        color = MetroColors.Accent,
+                        trackColor = Color(0xFF222222)
+                    )
+                    if (filesDone > 0L) {
+                        val mb = bytesDone / (1024L * 1024L)
+                        val detail = if (mb > 0L) "$filesDone files · ${mb} MB" else "$filesDone files extracted"
+                        Text(
+                            text = detail,
+                            style = MetroTypography.MonoLog.copy(color = MetroColors.Accent)
+                        )
+                    }
+                }
+            }
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MetroColors.Accent, RectangleShape)
+                    .clickable(onClick = onSelectFfu)
+                    .padding(vertical = 18.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Select .ffu Firmware",
+                    color = Color.White,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            if (!errorText.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(18.dp))
+                MetroTile(
+                    modifier = Modifier.fillMaxWidth(),
+                    background = Color(0xFF1A0A0A),
+                    borderColor = MetroColors.Danger
+                ) {
+                    Text(
+                        text = errorText,
+                        style = MetroTypography.MonoLog.copy(color = MetroColors.Danger),
+                        modifier = Modifier.padding(14.dp),
+                        softWrap = true
+                    )
+                }
+            }
+
+            if (canCancelToHome) {
+                Spacer(modifier = Modifier.height(20.dp))
+                MetroActionChip(label = "back to home", onClick = onBackToHome)
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeScreen(
+    profileDisplayName: String,
+    profileDir: File,
+    onStart: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenStore: () -> Unit,
+    onChangeFfu: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 24.dp, vertical = 20.dp),
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        // Top header
+        Column {
+            Text(text = "FFUBOX", style = MetroTypography.AppKicker)
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "home",
+                style = MetroTypography.PivotActive
+            )
+        }
+
+        // Center card + primary Start button
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            MetroTile(
+                modifier = Modifier.fillMaxWidth(),
+                background = MetroColors.Surface,
+                borderColor = MetroColors.TileBorder
+            ) {
+                Column(modifier = Modifier.padding(20.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("VIRTUAL PHONE", style = MetroTypography.TileCaption)
+                        Text(
+                            text = "READY",
+                            color = Color(0xFF7CFC00),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = profileDisplayName,
+                        style = MetroTypography.TileTitle
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = profileDir.name,
+                        style = MetroTypography.MonoLog.copy(color = MetroColors.TextSecondary)
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MetroColors.Accent, RectangleShape)
+                    .clickable(onClick = onStart)
+                    .padding(vertical = 20.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Start",
+                    color = Color.White,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+
+        // Bottom secondary compact actions
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            MetroActionChip(label = "settings", onClick = onOpenSettings)
+            MetroActionChip(label = "store", onClick = onOpenStore)
+            MetroActionChip(label = "change .ffu", onClick = onChangeFfu)
+        }
+    }
+}
+
+@Composable
+private fun SettingsScreen(
     hostInfo: HostInfo,
     profileDir: File,
-    profilePresent: Boolean,
-    hasStartHost: Boolean,
-    hasFltMc: Boolean,
-    hasBootPrep: Boolean,
+    profileDisplayName: String,
+    profileCheck: ProfileCheckState,
     enableFastmem: Boolean,
     isRunningGuest: Boolean,
     runningLabel: String,
-    isInspectingFfu: Boolean,
-    onBootW10mShell: () -> Unit,
+    logTail: String,
+    onBack: () -> Unit,
+    onToggleFastmem: (Boolean) -> Unit,
     onRunFltMc: () -> Unit,
     onRunBootPrep: () -> Unit,
-    onPickFfu: () -> Unit,
-    onRescanProfile: () -> Unit
+    onImportFfu: () -> Unit,
+    onDeleteProfile: () -> Unit,
+    onOpenStore: () -> Unit,
+    onRefreshLogs: () -> Unit,
+    onClearLogs: () -> Unit,
+    onCopyLogs: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Wide Live Tile: System / JIT
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("settings & tools", style = MetroTypography.PivotActive)
+            MetroActionChip(label = "back", onClick = onBack)
+        }
+
+        // JIT Engine info
+        Text("jit engine", style = MetroTypography.SectionHeader)
         MetroTile(
             modifier = Modifier.fillMaxWidth(),
-            background = MetroColors.Accent
+            background = MetroColors.Surface,
+            borderColor = MetroColors.TileBorder
         ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Text("SYSTEM / JIT ENGINE", style = MetroTypography.TileCaption)
-                Spacer(modifier = Modifier.height(6.dp))
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     text = if (hostInfo.tier.contains("Dynarmic", ignoreCase = true))
                         "Dynarmic ARM32→ARM64 JIT"
                     else
                         hostInfo.tier,
-                    style = MetroTypography.TileTitle
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = "Arch: ${hostInfo.arch}   Page: ${hostInfo.hostPageSize}B   AArch32 EL0: ${hostInfo.aarch32El0}",
-                    style = MetroTypography.TileValue
+                    style = MetroTypography.TileValue.copy(fontWeight = FontWeight.SemiBold)
                 )
                 Text(
-                    text = "W^X mprotect: ${hostInfo.wxMprotect}   memfd dual: ${hostInfo.wxMemfdDual}   fastmem: ${if (enableFastmem) "ON" else "OFF"}",
-                    style = MetroTypography.TileCaption
+                    text = "Arch: ${hostInfo.arch} · Page: ${hostInfo.hostPageSize}B · AArch32 EL0: ${hostInfo.aarch32El0}",
+                    style = MetroTypography.TileCaption.copy(color = MetroColors.TextSecondary)
                 )
-            }
-        }
-
-        // Wide Live Tile: Active Profile
-        MetroTile(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(onClick = onRescanProfile),
-            background = if (profilePresent) Color(0xFF005A9E) else Color(0xFF1A1A1A),
-            borderColor = if (profilePresent) MetroColors.Accent else Color(0xFF3A3A3A)
-        ) {
-            Column(modifier = Modifier.padding(16.dp)) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("ACTIVE PROFILE", style = MetroTypography.TileCaption)
-                    Text(
-                        text = if (profilePresent) "READY" else "MISSING",
-                        color = if (profilePresent) Color(0xFF7CFC00) else MetroColors.Warning,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Dynarmic fastmem", style = MetroTypography.TileValue)
+                        Text(
+                            "Direct 4GB arena offset addressing",
+                            style = MetroTypography.TileCaption.copy(color = MetroColors.TextSecondary)
+                        )
+                    }
+                    Switch(
+                        checked = enableFastmem,
+                        onCheckedChange = onToggleFastmem,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = MetroColors.Accent,
+                            uncheckedThumbColor = Color.White,
+                            uncheckedTrackColor = Color(0xFF333333)
+                        )
                     )
                 }
-                Spacer(modifier = Modifier.height(6.dp))
-                Text("${profileDir.name} (W10M)", style = MetroTypography.TileTitle)
-                Spacer(modifier = Modifier.height(4.dp))
+            }
+        }
+
+        // Profile management
+        Text("profile", style = MetroTypography.SectionHeader)
+        MetroTile(
+            modifier = Modifier.fillMaxWidth(),
+            background = MetroColors.Surface,
+            borderColor = MetroColors.TileBorder
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(profileDisplayName, style = MetroTypography.TileValue.copy(fontWeight = FontWeight.SemiBold))
                 Text(
                     text = profileDir.absolutePath,
-                    style = MetroTypography.MonoLog.copy(color = Color.White.copy(alpha = 0.72f))
+                    style = MetroTypography.MonoLog.copy(color = MetroColors.TextSecondary)
                 )
-                Spacer(modifier = Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    MetroActionChip(
-                        label = if (isInspectingFfu) "inspecting..." else "import / inspect .ffu",
-                        onClick = onPickFfu
-                    )
-                    MetroActionChip(
-                        label = "rescan",
-                        onClick = onRescanProfile
-                    )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MetroActionChip(label = "import .ffu", onClick = onImportFfu)
+                    MetroActionChip(label = "store / sideload", onClick = onOpenStore)
+                    MetroActionChip(label = "delete profile", onClick = onDeleteProfile)
                 }
             }
         }
 
-        // Wide Live Tile: Boot W10M Shell (StartHost.exe -> ANativeWindow SurfaceView)
-        MetroTile(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(enabled = !isRunningGuest, onClick = onBootW10mShell),
-            background = if (hasStartHost) Color(0xFF107C10) else Color(0xFF1A1A1A),
-            borderColor = if (hasStartHost) Color(0xFF2EA043) else Color(0xFF3A3A3A)
-        ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("W10M SHELL • LIVE D3D11 SURFACE", style = MetroTypography.TileCaption)
-                    Text(
-                        text = if (hasStartHost) "1440×2560 • 400%" else "NO STARTHOST",
-                        color = if (hasStartHost) Color(0xFF98FB98) else MetroColors.Warning,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                Spacer(modifier = Modifier.height(6.dp))
-                Text("Boot W10M Shell (StartHost.exe)", style = MetroTypography.TileTitle)
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = if (hasStartHost)
-                        "Launches sihost.exe + StartHost.exe with real DXGI VSync onto ANativeWindow"
-                    else
-                        "Push rm1085_10586 profile (rootfs/Programs/Start/starthost.exe) to boot",
-                    style = MetroTypography.TileCaption
-                )
-            }
-        }
-
-        // 2x1 Action Tiles: fltMC.exe & BootPrep.exe
+        // Developer CLI tools
+        Text("developer tools", style = MetroTypography.SectionHeader)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -573,113 +856,95 @@ private fun StartPivot(
             MetroTile(
                 modifier = Modifier
                     .weight(1f)
-                    .height(142.dp)
-                    .clickable(enabled = !isRunningGuest, onClick = onRunFltMc),
-                background = if (hasFltMc) MetroColors.AccentDark else Color(0xFF1A1A1A),
-                borderColor = if (hasFltMc) MetroColors.Accent else Color(0xFF333333)
+                    .clickable(enabled = !isRunningGuest && profileCheck.hasFltMc, onClick = onRunFltMc),
+                background = MetroColors.Surface,
+                borderColor = if (profileCheck.hasFltMc) MetroColors.Accent else MetroColors.TileBorder
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(14.dp)
-                ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Text("fltMC.exe", style = MetroTypography.TileValue.copy(fontWeight = FontWeight.SemiBold))
                     Text(
-                        text = "WIN32 CUI • SUBSYS 3",
-                        style = MetroTypography.TileCaption,
-                        modifier = Modifier.align(Alignment.TopStart)
+                        text = if (isRunningGuest && runningLabel == "fltMC.exe") "running..."
+                        else if (profileCheck.hasFltMc) "run /? (CUI)" else "not found",
+                        style = MetroTypography.TileCaption.copy(color = MetroColors.TextSecondary)
                     )
-                    if (isRunningGuest && runningLabel == "fltMC.exe") {
-                        CircularProgressIndicator(
-                            color = Color.White,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier
-                                .size(26.dp)
-                                .align(Alignment.Center)
-                        )
-                    }
-                    Column(modifier = Modifier.align(Alignment.BottomStart)) {
-                        Text("fltMC.exe", style = MetroTypography.TileTitle)
-                        Text(
-                            text = if (hasFltMc) "tap to run /?" else "push profile first",
-                            style = MetroTypography.TileCaption
-                        )
-                    }
                 }
             }
 
             MetroTile(
                 modifier = Modifier
                     .weight(1f)
-                    .height(142.dp)
-                    .clickable(enabled = !isRunningGuest, onClick = onRunBootPrep),
-                background = if (hasBootPrep) Color(0xFF0063B1) else Color(0xFF1A1A1A),
-                borderColor = if (hasBootPrep) MetroColors.Accent else Color(0xFF333333)
+                    .clickable(enabled = !isRunningGuest && profileCheck.hasBootPrep, onClick = onRunBootPrep),
+                background = MetroColors.Surface,
+                borderColor = if (profileCheck.hasBootPrep) MetroColors.Accent else MetroColors.TileBorder
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(14.dp)
-                ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Text("BootPrep.exe", style = MetroTypography.TileValue.copy(fontWeight = FontWeight.SemiBold))
                     Text(
-                        text = "NATIVE NT • SUBSYS 2",
-                        style = MetroTypography.TileCaption,
-                        modifier = Modifier.align(Alignment.TopStart)
+                        text = if (isRunningGuest && runningLabel == "BootPrep.exe") "running..."
+                        else if (profileCheck.hasBootPrep) "run native NT" else "not found",
+                        style = MetroTypography.TileCaption.copy(color = MetroColors.TextSecondary)
                     )
-                    if (isRunningGuest && runningLabel == "BootPrep.exe") {
-                        CircularProgressIndicator(
-                            color = Color.White,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier
-                                .size(26.dp)
-                                .align(Alignment.Center)
-                        )
-                    }
-                    Column(modifier = Modifier.align(Alignment.BottomStart)) {
-                        Text("BootPrep.exe", style = MetroTypography.TileTitle)
-                        Text(
-                            text = if (hasBootPrep) "tap to execute" else "push profile first",
-                            style = MetroTypography.TileCaption
-                        )
-                    }
                 }
             }
         }
 
-        // Phase status footer tile
-        MetroTile(
+        // Diagnostic logs
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            background = MetroColors.Surface,
-            borderColor = MetroColors.TileBorder
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                Text("RUNTIME PIPELINE", style = MetroTypography.SectionHeader)
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Phase 3A verified on arm64-v8a hardware (0 UNIMPLs, 0 crashes). Use Store pivot to sideload .appx/.xap into overlay/WindowsApps.",
-                    style = MetroTypography.TileValue.copy(color = MetroColors.TextSecondary)
-                )
+            Text("diagnostic log", style = MetroTypography.SectionHeader)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MetroActionChip(label = "refresh", onClick = onRefreshLogs)
+                MetroActionChip(label = "copy", onClick = onCopyLogs)
+                MetroActionChip(label = "clear", onClick = onClearLogs)
             }
         }
 
-        Spacer(modifier = Modifier.height(20.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(220.dp)
+                .background(Color(0xFF0A0A0A))
+                .border(BorderStroke(1.dp, MetroColors.TileBorder), RectangleShape)
+                .verticalScroll(rememberScrollState())
+                .horizontalScroll(rememberScrollState())
+                .padding(10.dp)
+        ) {
+            Text(
+                text = logTail.ifBlank { "(log buffer empty)" },
+                style = MetroTypography.MonoLog
+            )
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
     }
 }
 
 @Composable
-private fun StorePivot(
+private fun StoreScreen(
     installedPackages: List<InstalledPackage>,
     sideloadStatus: String?,
     repositories: List<StoreRepository>,
+    onBack: () -> Unit,
     onSideload: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 4.dp),
+            .padding(horizontal = 20.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("windows phone store (mvp)", style = MetroTypography.SectionHeader)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("store & sideload", style = MetroTypography.PivotActive)
+            MetroActionChip(label = "back", onClick = onBack)
+        }
 
         MetroTile(
             modifier = Modifier
@@ -690,10 +955,10 @@ private fun StorePivot(
             Column(modifier = Modifier.padding(16.dp)) {
                 Text("SIDELOAD .APPX / .XAP", style = MetroTypography.TileCaption)
                 Spacer(modifier = Modifier.height(4.dp))
-                Text("install package from storage", style = MetroTypography.TileTitle)
+                Text("Install package from storage", style = MetroTypography.TileTitle)
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Parses AppxManifest.xml (DisplayName, PFN, Version, Arch, Executable, PackageDependency) and extracts to overlay/Program Files/WindowsApps/",
+                    text = "Extracts AppxManifest.xml and payload into overlay/Program Files/WindowsApps/",
                     style = MetroTypography.TileCaption
                 )
             }
@@ -713,9 +978,7 @@ private fun StorePivot(
             }
         }
 
-        Spacer(modifier = Modifier.height(4.dp))
         Text("installed packages (${installedPackages.size})", style = MetroTypography.SectionHeader)
-
         if (installedPackages.isEmpty()) {
             MetroTile(
                 modifier = Modifier.fillMaxWidth(),
@@ -723,7 +986,7 @@ private fun StorePivot(
                 borderColor = MetroColors.TileBorder
             ) {
                 Text(
-                    text = "No sideloaded packages yet. Tap the blue tile above to pick a .appx or .xap.",
+                    text = "No sideloaded packages yet.",
                     style = MetroTypography.TileValue.copy(color = MetroColors.TextSecondary),
                     modifier = Modifier.padding(14.dp)
                 )
@@ -745,19 +1008,11 @@ private fun StorePivot(
                             text = "Executable: ${pkg.executable}",
                             style = MetroTypography.MonoLog
                         )
-                        if (pkg.dependencies.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "Dependencies: " + pkg.dependencies.joinToString { "${it.name} (>=${it.minVersion})" },
-                                style = MetroTypography.MonoLog.copy(color = MetroColors.TextSecondary)
-                            )
-                        }
                     }
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
         Text("repositories", style = MetroTypography.SectionHeader)
         repositories.forEach { repo ->
             MetroTile(
@@ -782,89 +1037,6 @@ private fun StorePivot(
 }
 
 @Composable
-private fun SettingsPivot(
-    enableFastmem: Boolean,
-    onToggleFastmem: (Boolean) -> Unit,
-    logTail: String,
-    onRefreshLogs: () -> Unit,
-    onClearLogs: () -> Unit,
-    onCopyLogs: () -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 20.dp, vertical = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Text("jit & runtime", style = MetroTypography.SectionHeader)
-
-        MetroTile(
-            modifier = Modifier.fillMaxWidth(),
-            background = MetroColors.Surface,
-            borderColor = MetroColors.TileBorder
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Dynarmic fastmem", style = MetroTypography.TileValue.copy(fontWeight = FontWeight.SemiBold))
-                    Text(
-                        "Direct 4GB arena offset addressing (disable for slow-path debugging)",
-                        style = MetroTypography.TileCaption.copy(color = MetroColors.TextSecondary)
-                    )
-                }
-                Spacer(modifier = Modifier.width(12.dp))
-                Switch(
-                    checked = enableFastmem,
-                    onCheckedChange = onToggleFastmem,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = MetroColors.Accent,
-                        uncheckedThumbColor = Color.White,
-                        uncheckedTrackColor = Color(0xFF333333)
-                    )
-                )
-            }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("diagnostic log tail", style = MetroTypography.SectionHeader)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MetroActionChip(label = "refresh", onClick = onRefreshLogs)
-                MetroActionChip(label = "copy log", onClick = onCopyLogs)
-                MetroActionChip(label = "clear", onClick = onClearLogs)
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .background(Color(0xFF0A0A0A))
-                .border(BorderStroke(1.dp, MetroColors.TileBorder), RectangleShape)
-                .verticalScroll(rememberScrollState())
-                .horizontalScroll(rememberScrollState())
-                .padding(10.dp)
-        ) {
-            Text(
-                text = logTail.ifBlank { "(log buffer empty)" },
-                style = MetroTypography.MonoLog
-            )
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-    }
-}
-
-@Composable
 private fun ConsoleOutputDialog(
     result: GuestRunResult,
     onDismiss: () -> Unit,
@@ -872,14 +1044,12 @@ private fun ConsoleOutputDialog(
 ) {
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = true)
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .imePadding()
+                .safeDrawingPadding()
                 .padding(16.dp)
                 .background(Color(0xFF050505))
                 .border(BorderStroke(2.dp, MetroColors.Accent), RectangleShape)
@@ -901,11 +1071,6 @@ private fun ConsoleOutputDialog(
                 Text(
                     text = "exitCode=${result.exitCode}",
                     color = MetroColors.TextPrimary,
-                    fontSize = 12.sp
-                )
-                Text(
-                    text = "terminated=${result.terminated}",
-                    color = MetroColors.TextSecondary,
                     fontSize = 12.sp
                 )
                 Text(
@@ -960,134 +1125,13 @@ private fun ConsoleOutputDialog(
 }
 
 @Composable
-private fun FfuInspectDialog(
-    info: FfuInspectResult,
-    isExtracting: Boolean,
-    extractProgressText: String?,
-    onExtractProfile: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    val hasMainOs = info.ok && info.partitions.any { it.name.equals("MainOS", ignoreCase = true) }
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = true)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .imePadding()
-                .padding(16.dp)
-                .background(Color(0xFF050505))
-                .border(BorderStroke(2.dp, MetroColors.Accent), RectangleShape)
-                .padding(16.dp)
-        ) {
-            Text("FFU INSPECTOR", style = MetroTypography.SectionHeader)
-            Spacer(modifier = Modifier.height(8.dp))
-            if (!info.ok) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(160.dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    Text(
-                        text = info.error,
-                        style = MetroTypography.MonoLog.copy(color = MetroColors.Danger),
-                        softWrap = true
-                    )
-                }
-            } else {
-                Text("Platform ID: ${info.platformId}", style = MetroTypography.TileValue)
-                if (info.osVersion.isNotBlank()) {
-                    Text("OS Version: ${info.osVersion}", style = MetroTypography.TileValue)
-                }
-                Text(
-                    "Store v${info.storeVersion} • block=${info.blockSizeBytes}B • chunk=${info.chunkSizeBytes}B • mapped=${info.mappedBlockCount}",
-                    style = MetroTypography.TileCaption.copy(color = MetroColors.TextSecondary)
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                Text("Partitions (${info.partitions.size})", style = MetroTypography.SectionHeader)
-                Spacer(modifier = Modifier.height(4.dp))
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(200.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    info.partitions.forEach { p ->
-                        val sizeMb = p.sizeBytes / (1024 * 1024)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(MetroColors.Surface)
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = p.name,
-                                style = MetroTypography.MonoLog,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "${p.fs} • ${sizeMb}MB",
-                                style = MetroTypography.MonoLog.copy(color = MetroColors.Accent)
-                            )
-                        }
-                    }
-                }
-                if (extractProgressText != null) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        if (isExtracting) {
-                            CircularProgressIndicator(
-                                color = MetroColors.Accent,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        Text(
-                            text = extractProgressText,
-                            style = MetroTypography.MonoLog.copy(
-                                color = if (extractProgressText.startsWith("Extract failed")) MetroColors.Danger else Color(0xFF7CFC00)
-                            ),
-                            softWrap = true
-                        )
-                    }
-                }
-            }
-            Spacer(modifier = Modifier.height(12.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End
-            ) {
-                if (hasMainOs && !isExtracting) {
-                    MetroActionChip(label = "extract profile", onClick = onExtractProfile)
-                    Spacer(modifier = Modifier.width(10.dp))
-                }
-                MetroActionChip(
-                    label = if (isExtracting) "extracting..." else "close",
-                    onClick = { if (!isExtracting) onDismiss() }
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun W10mShellDialog(
     profileDir: File,
     enableFastmem: Boolean,
     onDismiss: () -> Unit
 ) {
     var frameCount by remember { mutableIntStateOf(0) }
-    var statusText by remember { mutableStateOf("Booting sihost.exe → StartHost.exe...") }
+    var statusText by remember { mutableStateOf("Booting Windows 10 Mobile...") }
     var shellError by remember { mutableStateOf<String?>(null) }
     var showLogs by remember { mutableStateOf(false) }
     var liveLogs by remember { mutableStateOf("") }
@@ -1100,7 +1144,6 @@ private fun W10mShellDialog(
     }
 
     LaunchedEffect(profileDir, enableFastmem) {
-        // Launch W10M shell on a background IO thread
         launch(Dispatchers.IO) {
             val raw = runCatching {
                 NativeBridge.nativeStartW10mShell(profileDir.absolutePath, enableFastmem)
@@ -1121,7 +1164,6 @@ private fun W10mShellDialog(
             }
         }
 
-        // Poll live frame count & logs while dialog is open
         while (true) {
             val fc = runCatching { NativeBridge.nativeGetShellFrameCount() }.getOrDefault(0)
             frameCount = fc
@@ -1142,14 +1184,14 @@ private fun W10mShellDialog(
             runCatching { NativeBridge.nativeStopShell() }
             onDismiss()
         },
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
+                .systemBarsPadding()
         ) {
-            // Centered 9:16 SurfaceView receiving live 1440x2560 RGBA frames via ANativeWindow
             AndroidView(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -1179,12 +1221,11 @@ private fun W10mShellDialog(
                 }
             )
 
-            // Top translucent HUD bar
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
-                    .background(Color.Black.copy(alpha = 0.65f))
+                    .background(Color.Black.copy(alpha = 0.72f))
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
@@ -1199,41 +1240,41 @@ private fun W10mShellDialog(
                     modifier = Modifier.weight(1f)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MetroActionChip(
-                        label = if (showLogs) "hide logs" else "logs",
-                        onClick = {
-                            showLogs = !showLogs
-                            if (showLogs) {
-                                liveLogs = runCatching { NativeBridge.nativeGetLogTail(100) }.getOrDefault("")
-                            }
-                        }
-                    )
-                    MetroActionChip(
-                        label = "stop",
-                        onClick = {
-                            runCatching { NativeBridge.nativeStopShell() }
-                            onDismiss()
-                        }
-                    )
-                }
+                MetroActionChip(
+                    label = if (showLogs) "hide log" else "log",
+                    onClick = { showLogs = !showLogs }
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                MetroActionChip(
+                    label = "stop",
+                    onClick = {
+                        runCatching { NativeBridge.nativeStopShell() }
+                        onDismiss()
+                    }
+                )
             }
 
-            // Optional toggleable diagnostic log overlay
             if (showLogs || shellError != null) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(260.dp)
-                        .background(Color(0xE60A0A0A))
-                        .border(BorderStroke(1.dp, MetroColors.Accent), RectangleShape)
-                        .padding(10.dp)
+                        .height(220.dp)
+                        .background(Color.Black.copy(alpha = 0.85f))
+                        .border(BorderStroke(1.dp, MetroColors.TileBorder), RectangleShape)
                         .verticalScroll(rememberScrollState())
+                        .padding(10.dp)
                 ) {
                     Text(
-                        text = if (liveLogs.isNotBlank()) liveLogs else (shellError ?: "Waiting for logs..."),
-                        style = MetroTypography.MonoLog.copy(color = Color.White.copy(alpha = 0.9f))
+                        text = buildString {
+                            if (shellError != null) {
+                                appendLine("ERROR: $shellError")
+                                appendLine()
+                            }
+                            append(liveLogs.ifBlank { "(waiting for logs...)" })
+                        },
+                        style = MetroTypography.MonoLog,
+                        softWrap = true
                     )
                 }
             }
@@ -1244,14 +1285,20 @@ private fun W10mShellDialog(
 @Composable
 private fun MetroTile(
     modifier: Modifier = Modifier,
-    background: Color = MetroColors.Accent,
-    borderColor: Color = background,
+    background: Color = MetroColors.Surface,
+    borderColor: Color = Color.Transparent,
     content: @Composable () -> Unit
 ) {
     Box(
         modifier = modifier
             .background(background, RectangleShape)
-            .border(BorderStroke(1.dp, borderColor), RectangleShape)
+            .then(
+                if (borderColor != Color.Transparent) {
+                    Modifier.border(BorderStroke(1.dp, borderColor), RectangleShape)
+                } else {
+                    Modifier
+                }
+            )
     ) {
         content()
     }
@@ -1264,15 +1311,16 @@ private fun MetroActionChip(
 ) {
     Box(
         modifier = Modifier
-            .border(BorderStroke(1.5.dp, Color.White.copy(alpha = 0.85f)), RectangleShape)
+            .background(Color.Black.copy(alpha = 0.35f), RectangleShape)
+            .border(BorderStroke(1.dp, Color.White.copy(alpha = 0.7f)), RectangleShape)
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 5.dp)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
         Text(
             text = label,
             color = Color.White,
             fontSize = 12.sp,
-            fontWeight = FontWeight.Normal
+            fontWeight = FontWeight.SemiBold
         )
     }
 }

@@ -186,6 +186,119 @@ private:
     std::unordered_map<std::string, ffubox::prep::RegfHive> hives_;
 };
 
+class CasefoldIndex {
+public:
+    CasefoldIndex(const std::string& rootfs_dir, const std::string& casefold_path)
+        : rootfs_dir_(rootfs_dir) {
+        if (!casefold_path.empty()) {
+            std::ifstream f(casefold_path);
+            std::string line;
+            while (std::getline(f, line)) {
+                const auto tab = line.find('\t');
+                if (tab == std::string::npos) continue;
+                std::string key = line.substr(0, tab);
+                std::string val = line.substr(tab + 1);
+                if (!val.empty() && val.back() == '\r') val.pop_back();
+                map_[std::move(key)] = std::move(val);
+            }
+        }
+    }
+
+    static std::string ToLower(std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    }
+
+    std::string Resolve(const std::string& rel_path) const {
+        if (rootfs_dir_.empty() || rel_path.empty()) return {};
+        std::string norm = rel_path;
+        std::replace(norm.begin(), norm.end(), '\\', '/');
+        while (!norm.empty() && norm.front() == '/') norm.erase(norm.begin());
+        while (!norm.empty() && norm.back() == '/') norm.pop_back();
+        if (norm.empty()) return {};
+
+        std::error_code ec;
+        const std::string lc = ToLower(norm);
+        auto it = map_.find(lc);
+        if (it != map_.end()) {
+            const auto p = std::filesystem::path(rootfs_dir_) / it->second;
+            if (std::filesystem::exists(p, ec)) {
+                return p.string();
+            }
+        }
+
+        const auto direct = std::filesystem::path(rootfs_dir_) / norm;
+        if (std::filesystem::exists(direct, ec)) {
+            return direct.string();
+        }
+
+        // Fallback: component-by-component case-insensitive directory walk
+        std::filesystem::path cur = rootfs_dir_;
+        size_t pos = 0;
+        while (pos < norm.size()) {
+            const size_t slash = norm.find('/', pos);
+            const std::string comp = (slash == std::string::npos)
+                                         ? norm.substr(pos)
+                                         : norm.substr(pos, slash - pos);
+            pos = (slash == std::string::npos) ? norm.size() : slash + 1;
+            if (comp.empty()) continue;
+
+            const auto next_direct = cur / comp;
+            if (std::filesystem::exists(next_direct, ec)) {
+                cur = next_direct;
+                continue;
+            }
+            const std::string comp_lc = ToLower(comp);
+            bool matched = false;
+            for (const auto& entry : std::filesystem::directory_iterator(cur, ec)) {
+                if (ec) break;
+                if (ToLower(entry.path().filename().string()) == comp_lc) {
+                    cur = entry.path();
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return {};
+        }
+        return std::filesystem::exists(cur, ec) ? cur.string() : std::string{};
+    }
+
+    std::string FindStartHost(std::string& out_guest_path) const {
+        const std::pair<const char*, const char*> candidates[] = {
+            {"Programs/Start/StartHost.exe", "C:\\Programs\\Start\\StartHost.exe"},
+            {"Windows/System32/StartHost.exe", "C:\\Windows\\System32\\StartHost.exe"},
+        };
+        for (const auto& c : candidates) {
+            const std::string p = Resolve(c.first);
+            if (!p.empty()) {
+                out_guest_path = c.second;
+                return p;
+            }
+        }
+        // Scan casefold map for any */starthost.exe
+        std::error_code ec;
+        for (const auto& kv : map_) {
+            const std::string& k = kv.first;
+            if (k == "starthost.exe" ||
+                (k.size() > 14 && k.compare(k.size() - 14, 14, "/starthost.exe") == 0)) {
+                const auto p = std::filesystem::path(rootfs_dir_) / kv.second;
+                if (std::filesystem::exists(p, ec)) {
+                    std::string win_rel = kv.second;
+                    std::replace(win_rel.begin(), win_rel.end(), '/', '\\');
+                    out_guest_path = "C:\\" + win_rel;
+                    return p.string();
+                }
+            }
+        }
+        return {};
+    }
+
+private:
+    std::string rootfs_dir_;
+    std::unordered_map<std::string, std::string> map_;
+};
+
 std::string MakeRunErrorJson(const std::string& error,
                              bool terminated = false,
                              uint32_t exit_code = 1,
@@ -267,17 +380,29 @@ Java_org_ffubox_app_NativeBridge_nativeRunGuestExe(JNIEnv* env,
     }
 
     const std::string rootfs_dir = profile_dir + "/rootfs";
-    const std::string sys32_dir = rootfs_dir + "/Windows/System32";
     const std::string overlay_dir = profile_dir + "/overlay";
     const std::string casefold_path = profile_dir + "/casefold_index.txt";
+    CasefoldIndex cf(rootfs_dir, casefold_path);
 
-    if (!std::filesystem::exists(sys32_dir + "/ntdll.dll")) {
+    const std::string ntdll_path = cf.Resolve("Windows/System32/ntdll.dll");
+    if (ntdll_path.empty()) {
         return env->NewStringUTF(
-            MakeRunErrorJson("Missing ntdll.dll at " + sys32_dir + "/ntdll.dll").c_str());
+            MakeRunErrorJson("Missing ntdll.dll under " + rootfs_dir + "/Windows/System32").c_str());
     }
-    if (!std::filesystem::exists(sys32_dir + "/" + exe_name)) {
+    const std::string exe_path = cf.Resolve("Windows/System32/" + exe_name);
+    if (exe_path.empty()) {
         return env->NewStringUTF(
-            MakeRunErrorJson("Missing executable at " + sys32_dir + "/" + exe_name).c_str());
+            MakeRunErrorJson("Missing executable " + exe_name + " under " + rootfs_dir + "/Windows/System32").c_str());
+    }
+    const std::string apiset_path = cf.Resolve("Windows/System32/ApiSetSchema.dll");
+    if (apiset_path.empty()) {
+        return env->NewStringUTF(
+            MakeRunErrorJson("Missing ApiSetSchema.dll under " + rootfs_dir + "/Windows/System32").c_str());
+    }
+    const std::string kbase_path = cf.Resolve("Windows/System32/kernelbase.dll");
+    if (kbase_path.empty()) {
+        return env->NewStringUTF(
+            MakeRunErrorJson("Missing kernelbase.dll under " + rootfs_dir + "/Windows/System32").c_str());
     }
 
     std::error_code ec;
@@ -291,13 +416,15 @@ Java_org_ffubox_app_NativeBridge_nativeRunGuestExe(JNIEnv* env,
 
     ffubox::nt32::ApiSetResolver apiset;
     std::string err;
-    if (!apiset.LoadFromFile(sys32_dir + "/ApiSetSchema.dll", &err)) {
+    if (!apiset.LoadFromFile(apiset_path, &err)) {
         return env->NewStringUTF(MakeRunErrorJson("ApiSetSchema load failed: " + err).c_str());
     }
 
     RegfRegistryAdapter reg;
-    const bool has_sys = reg.Mount("SYSTEM", sys32_dir + "/config/SYSTEM");
-    const bool has_sw = reg.Mount("SOFTWARE", sys32_dir + "/config/SOFTWARE");
+    const std::string sys_hive_path = cf.Resolve("Windows/System32/config/SYSTEM");
+    const std::string sw_hive_path = cf.Resolve("Windows/System32/config/SOFTWARE");
+    const bool has_sys = !sys_hive_path.empty() && reg.Mount("SYSTEM", sys_hive_path);
+    const bool has_sw = !sw_hive_path.empty() && reg.Mount("SOFTWARE", sw_hive_path);
     if (!has_sys || !has_sw) {
         ffubox::Logger::Instance().Log(
             ffubox::LogTag::REG,
@@ -338,19 +465,19 @@ Java_org_ffubox_app_NativeBridge_nativeRunGuestExe(JNIEnv* env,
     });
 
     ffubox::nt32::SsnTable ssn_table;
-    if (!ffubox::nt32::ExtractSsnTableFromFile(sys32_dir + "/ntdll.dll", ssn_table, &err)) {
+    if (!ffubox::nt32::ExtractSsnTableFromFile(ntdll_path, ssn_table, &err)) {
         return env->NewStringUTF(MakeRunErrorJson("SSN extraction failed: " + err).c_str());
     }
     kernel.SetSsnTable(std::move(ssn_table));
 
     ffubox::nt32::LoadedModule ntdll_mod, kbase_mod, exe_mod;
-    if (!loader.LoadImageFromFile(sys32_dir + "/ntdll.dll", ntdll_mod, &err)) {
+    if (!loader.LoadImageFromFile(ntdll_path, ntdll_mod, &err)) {
         return env->NewStringUTF(MakeRunErrorJson("Failed to load ntdll.dll: " + err).c_str());
     }
-    if (!loader.LoadImageFromFile(sys32_dir + "/kernelbase.dll", kbase_mod, &err)) {
+    if (!loader.LoadImageFromFile(kbase_path, kbase_mod, &err)) {
         return env->NewStringUTF(MakeRunErrorJson("Failed to load kernelbase.dll: " + err).c_str());
     }
-    if (!loader.LoadImageFromFile(sys32_dir + "/" + exe_name, exe_mod, &err)) {
+    if (!loader.LoadImageFromFile(exe_path, exe_mod, &err)) {
         return env->NewStringUTF(MakeRunErrorJson("Failed to load " + exe_name + ": " + err).c_str());
     }
 
@@ -595,10 +722,20 @@ Java_org_ffubox_app_NativeBridge_nativeExtractFfuProfileFd(JNIEnv* env,
         ffubox::prep::WriteProfileManifest(*profile, out_dir, os_build, &err);
     }
 
+    // Verify extracted core binaries case-insensitively
+    CasefoldIndex verify_cf(rootfs_dir, out_dir + "/casefold_index.txt");
+    std::string verified_starthost_guest;
+    const std::string verified_starthost = verify_cf.FindStartHost(verified_starthost_guest);
+    const std::string verified_apiset = verify_cf.Resolve("Windows/System32/ApiSetSchema.dll");
+    const std::string verified_ntdll = verify_cf.Resolve("Windows/System32/ntdll.dll");
+
     ffubox::Logger::Instance().Log(
         ffubox::LogTag::PREP,
         "Extracted profile " + profile_id + " (" + os_build + "): files=" +
-        std::to_string(stats.files_extracted) + " bytes=" + std::to_string(stats.bytes_written));
+        std::to_string(stats.files_extracted) + " bytes=" + std::to_string(stats.bytes_written) +
+        " ntdll=" + (verified_ntdll.empty() ? "MISSING" : verified_ntdll) +
+        " apiset=" + (verified_apiset.empty() ? "MISSING" : verified_apiset) +
+        " starthost=" + (verified_starthost.empty() ? "MISSING" : verified_starthost));
     ffubox::Logger::Instance().Flush();
 
     std::ostringstream oss;
@@ -610,7 +747,42 @@ Java_org_ffubox_app_NativeBridge_nativeExtractFfuProfileFd(JNIEnv* env,
         << "\"bytesWritten\":" << stats.bytes_written << ","
         << "\"profileDir\":\"" << JsonEscape(out_dir) << "\","
         << "\"platformId\":\"" << JsonEscape(disk.Info().platform_id) << "\","
-        << "\"osVersion\":\"" << JsonEscape(os_build) << "\""
+        << "\"osVersion\":\"" << JsonEscape(os_build) << "\","
+        << "\"hasNtdll\":" << (!verified_ntdll.empty() ? "true" : "false") << ","
+        << "\"hasApiSet\":" << (!verified_apiset.empty() ? "true" : "false") << ","
+        << "\"hasStartHost\":" << (!verified_starthost.empty() ? "true" : "false")
+        << "}";
+    return env->NewStringUTF(oss.str().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_ffubox_app_NativeBridge_nativeCheckProfile(JNIEnv* env, jobject /*thiz*/, jstring profile_dir_j) {
+    const std::string profile_dir = JStringToStdString(env, profile_dir_j);
+    if (profile_dir.empty()) {
+        return env->NewStringUTF("{\"ready\":false}");
+    }
+    const std::string rootfs_dir = profile_dir + "/rootfs";
+    const std::string casefold_path = profile_dir + "/casefold_index.txt";
+    CasefoldIndex cf(rootfs_dir, casefold_path);
+
+    const bool has_ntdll = !cf.Resolve("Windows/System32/ntdll.dll").empty();
+    const bool has_apiset = !cf.Resolve("Windows/System32/ApiSetSchema.dll").empty();
+    std::string starthost_guest;
+    const std::string starthost_host = cf.FindStartHost(starthost_guest);
+    const bool has_starthost = !starthost_host.empty();
+    const bool has_fltmc = !cf.Resolve("Windows/System32/fltMC.exe").empty();
+    const bool has_bootprep = !cf.Resolve("Windows/System32/BootPrep.exe").empty();
+    const bool ready = has_ntdll && has_apiset && has_starthost;
+
+    std::ostringstream oss;
+    oss << "{"
+        << "\"ready\":" << (ready ? "true" : "false") << ","
+        << "\"hasNtdll\":" << (has_ntdll ? "true" : "false") << ","
+        << "\"hasApiSet\":" << (has_apiset ? "true" : "false") << ","
+        << "\"hasStartHost\":" << (has_starthost ? "true" : "false") << ","
+        << "\"hasFltMc\":" << (has_fltmc ? "true" : "false") << ","
+        << "\"hasBootPrep\":" << (has_bootprep ? "true" : "false") << ","
+        << "\"startHostPath\":\"" << JsonEscape(starthost_guest) << "\""
         << "}";
     return env->NewStringUTF(oss.str().c_str());
 }
@@ -660,32 +832,45 @@ Java_org_ffubox_app_NativeBridge_nativeStartW10mShell(JNIEnv* env,
     }
 
     const std::string rootfs_dir = profile_dir + "/rootfs";
-    const std::string sys32_dir = rootfs_dir + "/Windows/System32";
     const std::string casefold_path = profile_dir + "/casefold_index.txt";
+    CasefoldIndex cf(rootfs_dir, casefold_path);
 
-    if (!std::filesystem::exists(sys32_dir + "/ntdll.dll")) {
+    const std::string ntdll_host = cf.Resolve("Windows/System32/ntdll.dll");
+    if (ntdll_host.empty()) {
         return env->NewStringUTF(
-            MakeRunErrorJson("Missing ntdll.dll at " + sys32_dir + "/ntdll.dll").c_str());
+            MakeRunErrorJson("Missing ntdll.dll under " + rootfs_dir + "/Windows/System32").c_str());
     }
 
-    std::string starthost_host = rootfs_dir + "/Programs/Start/starthost.exe";
-    if (!std::filesystem::exists(starthost_host)) {
-        starthost_host = rootfs_dir + "/Programs/Start/StartHost.exe";
-    }
-    if (!std::filesystem::exists(starthost_host)) {
+    const std::string kbase_host = cf.Resolve("Windows/System32/kernelbase.dll");
+    if (kbase_host.empty()) {
         return env->NewStringUTF(
-            MakeRunErrorJson("Missing StartHost.exe under " + rootfs_dir + "/Programs/Start/").c_str());
+            MakeRunErrorJson("Missing kernelbase.dll under " + rootfs_dir + "/Windows/System32").c_str());
+    }
+
+    std::string starthost_guest;
+    const std::string starthost_host = cf.FindStartHost(starthost_guest);
+    if (starthost_host.empty()) {
+        return env->NewStringUTF(
+            MakeRunErrorJson("Missing StartHost.exe under " + rootfs_dir + " (checked Programs/Start and Windows/System32)").c_str());
+    }
+
+    const std::string apiset_host = cf.Resolve("Windows/System32/ApiSetSchema.dll");
+    if (apiset_host.empty()) {
+        return env->NewStringUTF(
+            MakeRunErrorJson("Missing ApiSetSchema.dll under " + rootfs_dir + "/Windows/System32").c_str());
     }
 
     ffubox::nt32::ApiSetResolver apiset;
     std::string err;
-    if (!apiset.LoadFromFile(sys32_dir + "/ApiSetSchema.dll", &err)) {
+    if (!apiset.LoadFromFile(apiset_host, &err)) {
         return env->NewStringUTF(MakeRunErrorJson("ApiSetSchema load failed: " + err).c_str());
     }
 
     RegfRegistryAdapter reg;
-    reg.Mount("SYSTEM", sys32_dir + "/config/SYSTEM");
-    reg.Mount("SOFTWARE", sys32_dir + "/config/SOFTWARE");
+    const std::string sys_hive_host = cf.Resolve("Windows/System32/config/SYSTEM");
+    const std::string sw_hive_host = cf.Resolve("Windows/System32/config/SOFTWARE");
+    if (!sys_hive_host.empty()) reg.Mount("SYSTEM", sys_hive_host);
+    if (!sw_hive_host.empty()) reg.Mount("SOFTWARE", sw_hive_host);
 
     g_shell_stop_requested.store(false, std::memory_order_release);
     g_shell_frame_count.store(0, std::memory_order_release);
@@ -742,22 +927,23 @@ Java_org_ffubox_app_NativeBridge_nativeStartW10mShell(JNIEnv* env,
 
         ffubox::nt32::SsnTable ntdll_ssn;
         std::string stage_err;
-        if (!ffubox::nt32::ExtractSsnTableFromFile(sys32_dir + "/ntdll.dll", ntdll_ssn, &stage_err)) {
+        if (!ffubox::nt32::ExtractSsnTableFromFile(ntdll_host, ntdll_ssn, &stage_err)) {
             return {false, "SSN extraction failed: " + stage_err};
         }
         kernel.SetSsnTable(std::move(ntdll_ssn));
         for (const char* w32_mod : {"MinUser.dll", "GDI32.dll", "dcomp.dll"}) {
+            const std::string mod_host = cf.Resolve(std::string("Windows/System32/") + w32_mod);
             ffubox::nt32::SsnTable extra;
-            if (ffubox::nt32::ExtractSsnTableFromFile(sys32_dir + "/" + w32_mod, extra, &stage_err)) {
+            if (!mod_host.empty() && ffubox::nt32::ExtractSsnTableFromFile(mod_host, extra, &stage_err)) {
                 kernel.MergeSsnTable(extra);
             }
         }
 
         ffubox::nt32::LoadedModule ntdll_mod, kbase_mod, exe_mod;
-        if (!loader.LoadImageFromFile(sys32_dir + "/ntdll.dll", ntdll_mod, &stage_err)) {
+        if (!loader.LoadImageFromFile(ntdll_host, ntdll_mod, &stage_err)) {
             return {false, "Failed to load ntdll.dll: " + stage_err};
         }
-        if (!loader.LoadImageFromFile(sys32_dir + "/kernelbase.dll", kbase_mod, &stage_err)) {
+        if (!loader.LoadImageFromFile(kbase_host, kbase_mod, &stage_err)) {
             return {false, "Failed to load kernelbase.dll: " + stage_err};
         }
         if (!loader.LoadImageFromFile(host_exe, exe_mod, &stage_err)) {
@@ -821,18 +1007,19 @@ Java_org_ffubox_app_NativeBridge_nativeStartW10mShell(JNIEnv* env,
         return {ok, last_err};
     };
 
-    const std::string sihost_host = sys32_dir + "/sihost.exe";
+    const std::string sihost_host = cf.Resolve("Windows/System32/sihost.exe");
     if (!g_shell_stop_requested.load(std::memory_order_acquire) &&
-        std::filesystem::exists(sihost_host)) {
+        !sihost_host.empty()) {
         ffubox::Logger::Instance().Log(ffubox::LogTag::LOADER, "W10M Shell: launching sihost.exe");
         run_shell_stage("sihost", sihost_host, "C:\\Windows\\System32\\sihost.exe", false, 8);
     }
 
     std::pair<bool, std::string> start_res{false, "Stopped before StartHost.exe"};
     if (!g_shell_stop_requested.load(std::memory_order_acquire)) {
-        ffubox::Logger::Instance().Log(ffubox::LogTag::LOADER, "W10M Shell: launching StartHost.exe");
+        ffubox::Logger::Instance().Log(
+            ffubox::LogTag::LOADER, "W10M Shell: launching " + starthost_guest);
         start_res = run_shell_stage(
-            "starthost", starthost_host, "C:\\Programs\\Start\\StartHost.exe", true, 0);
+            "starthost", starthost_host, starthost_guest, true, 0);
     }
 
     g_shell_running.store(false, std::memory_order_release);
